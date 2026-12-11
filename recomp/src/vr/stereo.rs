@@ -9,6 +9,13 @@
 //! - [`StereoStats`]: eye separation (IPD from the located views), per-eye FOV, the wide-FOV cull scale
 //!   ([`frustum_hscale_for`]) and frame pacing (display period, missed frames) from `xrWaitFrame`.
 //!
+//! - a HUD overlay camera ([`EyeRole::Overlay`], Wave 2) drawing only the HUD panel / menu render layers on top of the
+//!   eye image with its own depth (so world geometry never hides the panel, like an `XrCompositionLayerQuad`); the
+//!   game binary puts its display-space decode pass on it.
+//! - [`VrRigPose`] (Wave 2): when the comfort rig drives the view, eye = rig base x recenter x eye pose, and the
+//!   [`VrStageRoot`] entity (the HUD panel's parent, `HudStageRoot`) gets the same base x recenter, so the panel
+//!   lives in the same tracking space as the eyes.
+//!
 //! Pacing: the eye cameras run once per OpenXR frame (`xrWaitFrame` paces the loop at the runtime rate, 72/90/120 Hz);
 //! game logic keeps its own fixed 60 Hz step and is not tied to this rate.
 use bevy::camera::{CameraProjection, ManualTextureViewHandle, RenderTarget, SubCameraView};
@@ -21,6 +28,7 @@ use bevy::render::texture::ManualTextureViews;
 use bevy::transform::TransformSystems;
 use bevy_mod_openxr::render::{XR_TEXTURE_INDEX, locate_views};
 use bevy_mod_openxr::resources::{OxrCurrentSessionConfig, OxrFrameState, OxrViews};
+use crate::vr::hud_layer::HudRouteExcluded;
 use std::io::Write;
 
 /// Meta Quest 3 recommended per-eye swapchain size at 1.0 render scale (SteamVR / Link).
@@ -29,6 +37,11 @@ pub const EYE_SIZE: (u32, u32) = (2900, 3104);
 pub const EYE_MSAA: u32 = 4;
 /// Render layer of the flat path's stencil-mask camera (game_cams::STENCIL_LAYER).
 pub const STENCIL_LAYER: usize = 29;
+/// Camera orders. The flat path uses -1 (stencil), 0 (game), 1..3 (overlay, HUD, decode), 10 (movie) and VR-B uses
+/// 11 (menu); `hud_layer` re-targets cameras BY ORDER (1, 2, 10), so the eye cameras must never use those.
+pub const ORDER_EYE_STENCIL: isize = -3;
+pub const ORDER_EYE_GAME: isize = 20;
+pub const ORDER_EYE_OVERLAY: isize = 30;
 
 /// Put this on the flat game camera (the `spawn_view` seam): the eyes follow its transform.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -38,7 +51,40 @@ pub struct VrViewAnchor;
 pub enum EyeRole {
     Game,
     Stencil,
+    /// HUD panel / menu layers only, drawn after `Game` into the same eye image with a fresh depth buffer
+    Overlay,
 }
+
+/// Comfort-rig override of the view (Wave 2). `active` = eye = `base` x `recenter` x eye pose (eye translation in
+/// metres times [`StereoConfig::world_scale`]); else the eyes follow the [`VrViewAnchor`] as before.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct VrRigPose {
+    pub active: bool,
+    /// rig base in the game world (game camera position, yaw-only rotation incl. the player's snap / smooth turn)
+    pub base: Transform,
+    /// recenter transform in the tracking space (metres): rotation by -recenter yaw, minus the recentred head position
+    pub recenter: Transform,
+    /// apply head translation (6DoF); false = only the eye offsets around the head centre
+    pub head_position: bool,
+}
+
+impl Default for VrRigPose {
+    fn default() -> Self {
+        VrRigPose { active: false, base: Transform::IDENTITY, recenter: Transform::IDENTITY, head_position: true }
+    }
+}
+
+impl VrRigPose {
+    /// The recenter transform for a recentred yaw (rad) and head position (metres).
+    pub fn recenter_from(yaw: f32, pos: Vec3) -> Transform {
+        let inv = Quat::from_rotation_y(-yaw);
+        Transform { translation: -(inv * pos), rotation: inv, scale: Vec3::ONE }
+    }
+}
+
+/// The tracking-space root in the game world (parent of the HUD panel mesh: carries `hud_layer::HudStageRoot`).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct VrStageRoot;
 
 /// One per-eye camera (eye 0 = left, 1 = right).
 #[derive(Component, Clone, Copy, Debug)]
@@ -62,12 +108,14 @@ pub struct StereoConfig {
     pub stencil_layer: usize,
     /// also spawn the per-eye stencil cameras
     pub stencil: bool,
+    /// layers of the per-eye overlay camera (HUD panel); empty = no overlay camera
+    pub overlay_layers: Option<RenderLayers>,
 }
 
 impl Default for StereoConfig {
     fn default() -> Self {
         let world_scale = std::env::var("SCOOBY_VR_WORLD_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-        Self { world_scale, near: 0.1, far: 2000.0, game_layers: RenderLayers::layer(0), stencil_layer: STENCIL_LAYER, stencil: true }
+        Self { world_scale, near: 0.1, far: 2000.0, game_layers: RenderLayers::layer(0), stencil_layer: STENCIL_LAYER, stencil: true, overlay_layers: Some(RenderLayers::layer(crate::vr::hud_layer::HUD_QUAD_RENDER_LAYER)) }
     }
 }
 
@@ -164,10 +212,16 @@ impl Plugin for StereoPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<StereoConfig>()
             .init_resource::<StereoStats>()
+            .init_resource::<VrRigPose>()
+            .add_systems(Startup, spawn_stage_root)
             .add_systems(PreUpdate, (spawn_eye_cameras, despawn_eye_cameras))
             .add_systems(PostUpdate, update_eye_cameras.after(locate_views).before(TransformSystems::Propagate))
             .add_systems(Last, write_stats);
     }
+}
+
+fn spawn_stage_root(mut commands: Commands) {
+    commands.spawn((Transform::default(), Visibility::default(), VrStageRoot, crate::vr::hud_layer::HudStageRoot, Name::new("vr stage root")));
 }
 
 fn spawn_eye_cameras(
@@ -187,7 +241,7 @@ fn spawn_eye_cameras(
     for eye in 0..2u32 {
         commands.spawn((
             Camera3d::default(),
-            Camera { order: 20 + eye as isize, ..default() },
+            Camera { order: ORDER_EYE_GAME + eye as isize, ..default() },
             RenderTarget::TextureView(ManualTextureViewHandle(XR_TEXTURE_INDEX + eye)),
             Projection::custom(EyeProjection { near: cfg.near, far: cfg.far, ..default() }),
             Msaa::Sample4,
@@ -195,15 +249,31 @@ fn spawn_eye_cameras(
             cfg.game_layers.clone(),
             Transform::default(),
             EyeView { eye, role: EyeRole::Game },
+            HudRouteExcluded,
             Name::new(if eye == 0 { "vr eye L" } else { "vr eye R" }),
         ));
+        if let Some(layers) = &cfg.overlay_layers {
+            commands.spawn((
+                Camera3d::default(),
+                Camera { order: ORDER_EYE_OVERLAY + eye as isize, clear_color: ClearColorConfig::None, ..default() },
+                RenderTarget::TextureView(ManualTextureViewHandle(XR_TEXTURE_INDEX + eye)),
+                Projection::custom(EyeProjection { near: cfg.near, far: cfg.far, ..default() }),
+                Msaa::Sample4,
+                Tonemapping::None,
+                layers.clone(),
+                Transform::default(),
+                EyeView { eye, role: EyeRole::Overlay },
+                HudRouteExcluded,
+                Name::new(if eye == 0 { "vr overlay L" } else { "vr overlay R" }),
+            ));
+        }
         if cfg.stencil {
             let mut mask = Image::new_target_texture(res.x, res.y, TextureFormat::Rgba8Unorm, None);
             mask.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING;
             let mask = images.add(mask);
             commands.spawn((
                 Camera3d::default(),
-                Camera { order: 10 + eye as isize, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
+                Camera { order: ORDER_EYE_STENCIL + eye as isize, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
                 RenderTarget::Image(mask.clone().into()),
                 Projection::custom(EyeProjection { near: cfg.near, far: cfg.far, ..default() }),
                 Msaa::Off,
@@ -211,6 +281,7 @@ fn spawn_eye_cameras(
                 RenderLayers::layer(cfg.stencil_layer),
                 Transform::default(),
                 EyeView { eye, role: EyeRole::Stencil },
+                HudRouteExcluded,
             ));
             masks.push(mask);
         }
@@ -241,17 +312,30 @@ fn despawn_eye_cameras(
     info!("vr: eye cameras removed (session gone)");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_eye_cameras(
     cfg: Res<StereoConfig>,
     views: Res<OxrViews>,
     frame: Option<Res<OxrFrameState>>,
-    anchor: Query<&Transform, (With<VrViewAnchor>, Without<EyeView>)>,
-    mut eyes: Query<(&EyeView, &mut Camera, &mut Transform, &mut Projection)>,
+    rig: Res<VrRigPose>,
+    anchor: Query<&Transform, (With<VrViewAnchor>, Without<EyeView>, Without<VrStageRoot>)>,
+    mut root: Query<&mut Transform, (With<VrStageRoot>, Without<EyeView>, Without<VrViewAnchor>)>,
+    mut eyes: Query<(&EyeView, &mut Camera, &mut Transform, &mut Projection), (Without<VrViewAnchor>, Without<VrStageRoot>)>,
     mut stats: ResMut<StereoStats>,
 ) {
     let Some(frame) = frame else { return };
     let render = frame.should_render;
-    let base = anchor.iter().next().copied().unwrap_or_default();
+    // tracking space -> game world: the comfort rig (base x recenter) or the anchor (Wave 0 behaviour)
+    let (base, recenter) = if rig.active { (rig.base, rig.recenter) } else { (anchor.iter().next().copied().unwrap_or_default(), Transform::IDENTITY) };
+    let ws = cfg.world_scale;
+    for mut t in &mut root {
+        // world = base x (scale ws) x recenter: tracking-space metres become game units like the eye offsets
+        let r = Transform { translation: recenter.translation * ws, rotation: recenter.rotation, scale: Vec3::splat(ws) };
+        let want = base * r;
+        if *t != want {
+            *t = want;
+        }
+    }
     if frame.is_changed() {
         stats.xr_frames += 1;
         stats.rendered_frames += render as u64;
@@ -270,8 +354,14 @@ fn update_eye_cameras(
     if views.len() < 2 {
         return;
     }
-    let pos = |i: usize| Vec3::new(views[i].pose.position.x, views[i].pose.position.y, views[i].pose.position.z);
-    let ipd = pos(0).distance(pos(1));
+    let raw = |i: usize| Vec3::new(views[i].pose.position.x, views[i].pose.position.y, views[i].pose.position.z);
+    let centre = (raw(0) + raw(1)) * 0.5;
+    // recentred eye position (metres): without head translation only the offset around the head centre is kept
+    let pos = |i: usize| {
+        let p = recenter.rotation * raw(i) + recenter.translation;
+        if rig.active && !rig.head_position { p - (recenter.rotation * centre + recenter.translation) } else { p }
+    };
+    let ipd = raw(0).distance(raw(1));
     stats.ipd_m = ipd;
     stats.ipd_min_m = if stats.ipd_min_m == 0.0 { ipd } else { stats.ipd_min_m.min(ipd) };
     stats.ipd_max_m = stats.ipd_max_m.max(ipd);
@@ -286,7 +376,7 @@ fn update_eye_cameras(
             cam.is_active = render;
         }
         let o = &views[i].pose.orientation;
-        let eye = Transform { translation: pos(i) * cfg.world_scale, rotation: Quat::from_xyzw(o.x, o.y, o.z, o.w), scale: Vec3::ONE };
+        let eye = Transform { translation: pos(i) * ws, rotation: (recenter.rotation * Quat::from_xyzw(o.x, o.y, o.z, o.w)).normalize(), scale: Vec3::ONE };
         *tf = base * eye;
         if let Projection::Custom(c) = &mut *proj {
             if let Some(p) = c.get_mut::<EyeProjection>() {

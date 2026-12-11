@@ -33,6 +33,12 @@ pub(crate) fn parse_args() -> Args {
             "--route" => a.route = it.next(),
             "--rt" => a.rt = true,
             "--sound" => SOUND.store(true, std::sync::atomic::Ordering::Relaxed),
+            // Wave 2: opt-in VR; read by `vr::session::requested()` (feature `vr`), never a level name
+            "--vr" => {
+                if cfg!(not(feature = "vr")) {
+                    eprintln!("game: --vr needs the `vr` cargo feature; ignored");
+                }
+            }
             "--aspect" => {
                 let v = it.next().unwrap_or_default();
                 a.aspect = Some(v.split_once(':').and_then(|(w, h)| Some(w.parse::<f32>().ok()? / h.parse::<f32>().ok()?)).or_else(|| v.parse().ok()));

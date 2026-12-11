@@ -9,6 +9,7 @@
 //!
 //! Usage: game [LEVEL (default LOADER = disc boot)] [--iso PATH] [--frames N] [--autoplay] [--give-book] [--headless] [--shots DIR]
 //!   --frames N    quit after N runtime frames
+//!   --vr          (feature `vr`) play in the headset through OpenXR (SteamVR on Quest 3); also SCOOBY_VR=1
 //!   --autoplay    scripted pad (engine_j4 capture script: open the book next to a ghost, mash)
 //!   --give-book   debug: send book msg 0xe5 at frame 10 (implied by --shots)
 //!   --headless    no window: render into an offscreen image (needs --shots to be useful)
@@ -30,6 +31,9 @@ mod game_settings;
 mod game_audio;
 mod game_cams;
 mod game_route;
+// Wave 2: `--vr` glue (feature `vr` only; the flat build never compiles it)
+#[cfg(feature = "vr")]
+mod game_vr;
 use game_settings::args::{Args, parse_args};
 use game_cams::{GameCam, OccSpritesActive, OverlayWidth, STENCIL_LAYER, StencilMask, Target, TexAnimSwap, ViewAspect, apply_aspect, setup_cameras, stencil_occluders, stencil_on, stencil_particles, sub_particles, sync_stencil_cam};
 use game_audio::{AUDIO_GEN, CAP_MOVIE, SpuClip, StreamLoader, audio_device_watch, capture_finish, capture_on, capture_with, headless_audio, play_audio};
@@ -1060,6 +1064,12 @@ fn step_runtime(time: Res<Time>, mut game: ResMut<Game>, mut exit: MessageWriter
     let g = &mut *game;
     let steps = g.steps;
     g.prof.tick(steps);
+    // Wave 2 (VR): headset off -> the comfort rig froze the game (after its START opened the pause menu)
+    #[cfg(feature = "vr")]
+    if game_vr::frozen() {
+        g.fresh = true;
+        return;
+    }
     // WP-P3: MpegPlay blocks the engine: only the movie advances (one readMpeg step per update)
     if let Some(mv) = g.movie.as_mut() {
         let pad = padscript(g.steps, g.pad);
@@ -1071,6 +1081,9 @@ fn step_runtime(time: Res<Time>, mut game: ResMut<Game>, mut exit: MessageWriter
         g.steps += 1;
         g.fresh = true;
         if g.max_frames.is_some_and(|n| g.steps >= n) {
+            // Wave 2: the limit can hit during a movie (LOADER boot FMVs / LEGAL): report it like the logic path
+            // so `tools/gate.ps1` smoke-loader sees `N frames done`
+            eprintln!("game: {} frames done", g.steps);
             exit.write(AppExit::Success);
         }
         return;
@@ -2482,14 +2495,20 @@ fn game_main() {
         // SAFETY: start-up, before any other thread exists
         unsafe { std::env::set_var("GAME_LOGICCLIP", "1") };
     }
+    // Wave 2: opt-in VR (`--vr` / SCOOBY_VR=1, feature `vr`): process-local OpenXR runtime choice, before any thread
+    #[cfg(feature = "vr")]
+    let vr = game_vr::prepare();
+    #[cfg(not(feature = "vr"))]
+    let vr = false;
     let mut app = App::new();
     let headless = a.headless;
     if a.rt && cfg!(not(feature = "rt")) {
         eprintln!("game: --rt needs the `rt` cargo feature; ignored");
     }
     if a.headless {
-        app.add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }).disable::<WinitPlugin>())
-            .add_plugins(ScheduleRunnerPlugin::run_loop(std::time::Duration::from_millis(1)));
+        let plugins = DefaultPlugins.set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }).disable::<WinitPlugin>();
+        add_default_plugins(&mut app, plugins, vr);
+        app.add_plugins(ScheduleRunnerPlugin::run_loop(std::time::Duration::from_millis(1)));
         // P36 R12: GAME_HEADLESS_AUDIO=1 (test hook, soak runs): open the real output device without a
         // window, always at zero output volume (never audible; the graph and device stream still run)
         if headless_audio() {
@@ -2497,8 +2516,11 @@ fn game_main() {
             bevy_audio::AddAudioSource::add_audio_source::<SpuClip>(&mut app);
         }
     } else {
-        app.add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: Some(Window { title: if a.level == "LOADER" { "Scooby-Doo! Mystery Mayhem".into() } else { format!("Scooby-Doo! Mystery Mayhem - {}", a.level) }, resolution: a.res.or(pcs.graphics.resolution).map(|(w, h)| bevy::window::WindowResolution::new(w, h)).unwrap_or_default(), mode: game_settings::window_mode(pcs.graphics.window_mode), present_mode: game_settings::present_mode(pcs.graphics.vsync), ..default() }), ..default() }))
-            .add_plugins(bevy_audio::AudioPlugin { global_volume: bevy_audio::GlobalVolume::new(if sound_on() { bevy_audio::Volume::Linear(1.0) } else { bevy_audio::Volume::SILENT }), ..default() });
+        // VR: the desktop window is a mirror; xrWaitFrame paces the loop, so its present must not wait for vsync
+        let present_mode = if vr { bevy::window::PresentMode::AutoNoVsync } else { game_settings::present_mode(pcs.graphics.vsync) };
+        let plugins = DefaultPlugins.set(WindowPlugin { primary_window: Some(Window { title: if a.level == "LOADER" { "Scooby-Doo! Mystery Mayhem".into() } else { format!("Scooby-Doo! Mystery Mayhem - {}", a.level) }, resolution: a.res.or(pcs.graphics.resolution).map(|(w, h)| bevy::window::WindowResolution::new(w, h)).unwrap_or_default(), mode: game_settings::window_mode(pcs.graphics.window_mode), present_mode, ..default() }), ..default() });
+        add_default_plugins(&mut app, plugins, vr);
+        app.add_plugins(bevy_audio::AudioPlugin { global_volume: bevy_audio::GlobalVolume::new(if sound_on() { bevy_audio::Volume::Linear(1.0) } else { bevy_audio::Volume::SILENT }), ..default() });
         bevy_audio::AddAudioSource::add_audio_source::<SpuClip>(&mut app);
     }
     if let Some(d) = &a.shots {
@@ -2518,6 +2540,10 @@ fn game_main() {
         .insert_resource(ClearColor(Color::srgb(0.0, 0.0, 0.0)))
         .add_plugins(GamePlugin { args: a })
         .add_systems(Startup, cpu_light_clustering);
+    #[cfg(feature = "vr")]
+    if vr {
+        app.add_plugins(game_vr::GameVrPlugin);
+    }
     // P39 R5: a lost / reset GPU device (wgpu DeviceLost: driver reset or update, TDR) or another wgpu error
     // ended the app with only a log line (Bevy's default handler): keep its exit, add the crash.log record and
     // the player message box (shown below, after the loop)
@@ -2562,6 +2588,17 @@ fn game_main() {
     if let AppExit::Error(c) = code {
         std::process::exit(c.get() as i32);
     }
+}
+
+/// The app's DefaultPlugins group, wrapped with the OpenXR plugins on a VR run (Wave 2; flat runs: unchanged).
+fn add_default_plugins(app: &mut App, plugins: bevy::app::PluginGroupBuilder, vr: bool) {
+    #[cfg(feature = "vr")]
+    if vr {
+        app.add_plugins(game_vr::wrap(plugins));
+        return;
+    }
+    let _ = vr;
+    app.add_plugins(plugins);
 }
 
 /// P37 R1: the port lights everything in its own shaders (no Bevy point/spot lights, no clustered decals or

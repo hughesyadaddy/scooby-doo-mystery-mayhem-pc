@@ -19,12 +19,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// the 1:1 PS2 frustum). The renderer sets it when the output is wider than the view window so
 /// objects at the screen sides are not culled.
 pub static FRUSTUM_HSCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// Wave 2 (VR, not in the original): minimum frustum x / y scales for the headset's wide per-eye FOV plus head
+/// look (f32 bits, default 1.0 = no effect). Kept apart from [`FRUSTUM_HSCALE`] so the flat Hor+ path never
+/// overwrites it; the effective x scale is the larger of the two. Only the `--vr` path sets them.
+pub static FRUSTUM_VR_HSCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+pub static FRUSTUM_VR_VSCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 fn hscale() -> f32 {
-    f32::from_bits(FRUSTUM_HSCALE.load(Ordering::Relaxed))
+    f32::from_bits(FRUSTUM_HSCALE.load(Ordering::Relaxed)).max(f32::from_bits(FRUSTUM_VR_HSCALE.load(Ordering::Relaxed)))
+}
+fn vscale() -> f32 {
+    f32::from_bits(FRUSTUM_VR_VSCALE.load(Ordering::Relaxed))
 }
 /// Sets [`FRUSTUM_HSCALE`] (clamped to >= 1).
 pub fn set_frustum_hscale(s: f32) {
     FRUSTUM_HSCALE.store(s.max(1.0).to_bits(), Ordering::Relaxed);
+}
+/// Sets [`FRUSTUM_VR_HSCALE`] / [`FRUSTUM_VR_VSCALE`] (each clamped to 1..=128; NaN = 1). True when either changed
+/// (the caller then marks the cameras' frustums dirty).
+pub fn set_frustum_vr_scale(h: f32, v: f32) -> bool {
+    let c = |x: f32| if x.is_finite() { x.clamp(1.0, 128.0) } else { 1.0 };
+    let (h, v) = (c(h).to_bits(), c(v).to_bits());
+    let ch = FRUSTUM_VR_HSCALE.swap(h, Ordering::Relaxed) != h;
+    let cv = FRUSTUM_VR_VSCALE.swap(v, Ordering::Relaxed) != v;
+    ch || cv
 }
 
 /// DTMatrix / RwMatrix (right +0x0, up +0x10, at +0x20, pos +0x30; the flags word is dropped).
@@ -336,7 +353,7 @@ impl EFCamera {
         let [x, y] = self.GetViewWindow();
         self.guard_frustum = EFFrustum::SetFromCameraParams(
             x * self.guard_scale[0] * hscale(),
-            y * self.guard_scale[1],
+            y * self.guard_scale[1] * vscale(),
             self.rw.near,
             self.rw.far,
             self.GetCameraProjection(),
@@ -348,7 +365,7 @@ impl EFCamera {
     pub fn refresh_frustum(&mut self) {
         if self.frustum_dirty != 0 {
             let [x, y] = self.GetViewWindow();
-            self.frustum = EFFrustum::SetFromCameraParams(x * hscale(), y, self.rw.near, self.rw.far, self.GetCameraProjection());
+            self.frustum = EFFrustum::SetFromCameraParams(x * hscale(), y * vscale(), self.rw.near, self.rw.far, self.GetCameraProjection());
             self.frustum_dirty = 0;
         }
         let f = self.frustum;

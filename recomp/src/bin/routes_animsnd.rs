@@ -134,7 +134,8 @@ pub const EP6_L03_ANIMSND: &str = "f 60; gw 2a0000b6 120; x 20; f 250; gw 2a0000
 
 /// EP6/L05B (P23 R29 boss route, 8x `bookg` with refills at wisp source 0xb3): the ANIMSND route; routes_ep6 EP6/L05B
 /// is the P17_ANIMSND=0 route since P23 R32 (`bookgs`; R29: `bookgs` fails under ANIMSND).
-pub const EP6_L05B_ANIMSND: &str = "f 1000; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; f 600";
+// Wave 2 (G5): the opening `f 1000` idled while the boss charged the hero; open like routes_ep6 EP6/L05B instead.
+pub const EP6_L05B_ANIMSND: &str = "f 30; goto 238 119 970; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; goto 224.15 133.57 600; f 200; bookg 900 2a000012 0f; f 60; f 600";
 /// P23 R34: the EP6/L04A route before the NODESET + ANIMSND=0 fix (0x1ce `bookgr`, cwg 300 before 0x1d3), unchanged for ANIMSND.
 /// P23 R40 (C-faithful clip band, gameobj::clip_always): waitfar before 0x1cd (bookgs), untild 0x1d1 < 13,
 /// waitfar 0x1d3 off the wisp source before the 0x1d3 leg (same edits in routes_ep6 EP6/L04A).

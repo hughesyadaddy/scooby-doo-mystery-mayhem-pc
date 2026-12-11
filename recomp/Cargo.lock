@@ -4273,6 +4273,7 @@ dependencies = [
  "bevy_transform",
  "log",
  "na_mpeg2_decoder",
+ "openxr",
  "questvr-sys",
  "sha1_smol",
  "wgpu-types",
