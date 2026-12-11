@@ -1,0 +1,83 @@
+# VR-C hidden mock input script (questvr mock runtime format, INTEGRATION.md 6.1).
+# Plain lines drive the Touch controllers / headset (the questvr mock reads them too);
+# "#@pad" (Xbox pad) and "#@ctx" (expected scene) lines are hidden extensions read only by
+# scooby_recomp::vr::input::mock (the questvr mock skips them as comments).
+# Used by: vr::input tests (menus + gameplay with Touch and gamepad) and vr::comfort tests (head, headset off/on).
+head 0 0 1.2 0 0 0 0
+#@ctx 0.0 title
+# --- title: Touch X+Y chord = START (left Menu never arrives over Steam Link)
+input 1.0 /user/hand/left/input/x/click 1
+input 1.0 /user/hand/left/input/y/click 1
+input 1.2 /user/hand/left/input/x/click 0
+input 1.2 /user/hand/left/input/y/click 0
+# --- title: gamepad START
+#@pad 1.8 start 1
+#@pad 1.9 start 0
+#@ctx 2.5 menu
+# --- menu: Touch left stick down -> d-pad down, gamepad d-pad down, Touch A confirms
+input 2.6 /user/hand/left/input/thumbstick/y -1.0
+input 2.9 /user/hand/left/input/thumbstick/y 0.0
+#@pad 3.5 down 1
+#@pad 3.6 down 0
+input 4.0 /user/hand/right/input/a/click 1
+input 4.15 /user/hand/right/input/a/click 0
+#@ctx 4.8 gameplay
+# --- gameplay: Touch walks forward while the gamepad jumps
+input 5.0 /user/hand/left/input/thumbstick/y 1.0
+#@pad 5.1 south 1
+#@pad 5.6 south 0
+input 5.6 /user/hand/left/input/thumbstick/y 0.0
+# --- gameplay: gamepad walks left while Touch pulls the right trigger
+#@pad 6.0 lx -1.0
+input 6.05 /user/hand/right/input/trigger/value 1.0
+input 6.45 /user/hand/right/input/trigger/value 0.0
+#@pad 6.45 lx 0.0
+# --- gameplay: START from Touch X+Y, then from the gamepad
+input 6.55 /user/hand/left/input/x/click 1
+input 6.55 /user/hand/left/input/y/click 1
+input 6.7 /user/hand/left/input/x/click 0
+input 6.7 /user/hand/left/input/y/click 0
+#@pad 7.1 start 1
+#@pad 7.2 start 0
+# --- quick grip squeeze (0.3 s): L1+R1, no mod menu
+input 7.6 /user/hand/left/input/squeeze/value 1.0
+input 7.6 /user/hand/right/input/squeeze/value 1.0
+input 7.9 /user/hand/left/input/squeeze/value 0.0
+input 7.9 /user/hand/right/input/squeeze/value 0.0
+# --- both grips held 0.9 s: mod menu opens
+input 8.2 /user/hand/left/input/squeeze/value 1.0
+input 8.2 /user/hand/right/input/squeeze/value 1.0
+input 9.1 /user/hand/left/input/squeeze/value 0.0
+input 9.1 /user/hand/right/input/squeeze/value 0.0
+# --- both grips held 0.9 s again: mod menu closes
+input 9.8 /user/hand/left/input/squeeze/value 1.0
+input 9.8 /user/hand/right/input/squeeze/value 1.0
+input 10.7 /user/hand/left/input/squeeze/value 0.0
+input 10.7 /user/hand/right/input/squeeze/value 0.0
+# --- right stick click held 1.3 s: recenter (head turned 30 deg first)
+head 10.8 hold
+head 11.0 0.1 1.25 0.05 30 0 0
+input 11.1 /user/hand/right/input/thumbstick/click 1
+input 12.4 /user/hand/right/input/thumbstick/click 0
+# --- gamepad R3 held 1.2 s: recenter
+#@pad 12.8 rthumb 1
+#@pad 14.0 rthumb 0
+# --- gamepad LB+RB held 0.7 s: mod menu
+#@pad 14.1 lb 1
+#@pad 14.1 rb 1
+#@pad 14.8 lb 0
+#@pad 14.8 rb 0
+# --- headset off at 15.3 (proximity sensor); buttons pressed while off must not reach the game
+state 15.3 synchronized
+input 15.8 /user/hand/right/input/a/click 1
+input 16.0 /user/hand/right/input/a/click 0
+#@pad 16.5 east 1
+# --- headset back on (VISIBLE then FOCUSED); gamepad B still held from before -> swallowed until released
+state 17.0 visible
+state 17.05 focused
+#@pad 17.6 east 0
+#@pad 17.9 south 1
+#@pad 18.1 south 0
+#@ctx 18.5 cutscene
+head 18.5 hold
+#@ctx 20.0 gameplay
