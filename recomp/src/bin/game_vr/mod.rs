@@ -17,12 +17,13 @@
 use crate::*;
 use bevy::app::PluginGroupBuilder;
 use scooby_recomp::vr::comfort::{ComfortCameraIn, ComfortRigState, ComfortRigSystems, ComfortSettings, ComfortView, SceneKind, VrPause, VrSceneContext};
-use scooby_recomp::vr::hud_layer::{HudTarget, head_from_views};
+use scooby_recomp::vr::hud_layer::{HUD_QUAD_RENDER_LAYER, HudHeadPose, HudLayerConfig, HudTarget, head_from_views};
 use scooby_recomp::vr::input::{VrPad, merge_into, vr_input_system};
-use scooby_recomp::vr::menu::{VrMenuCam, VrMenuEvent, VrMenuOpen, VrMenuVisual, vr_menu_system};
+use scooby_recomp::vr::menu::{VrMenuCam, VrMenuEvent, VrMenuOpen, VrMenuSettings, VrMenuVisual, vr_menu_system};
 use scooby_recomp::vr::openxr_backend::resources::OxrViews;
 use scooby_recomp::vr::session;
-use scooby_recomp::vr::stereo::{EyeRole, EyeView, StereoConfig, StereoStats, VrRigPose, VrViewAnchor, frustum_hscale_for, max_eye_htan};
+use scooby_recomp::vr::stereo::{EyeRole, EyeView, StereoConfig, StereoStats, VrRigPose, VrStageRoot, VrViewAnchor, frustum_hscale_for, max_eye_htan};
+use bevy::camera::visibility::RenderLayers;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static FROZEN: AtomicBool = AtomicBool::new(false);
@@ -62,7 +63,10 @@ impl Plugin for GameVrPlugin {
         app.add_plugins(scooby_recomp::vr::VrGamePlugin)
             .configure_sets(Update, ComfortRigSystems.after(render_frame))
             .add_systems(Startup, sync_world_scale)
-            .add_systems(PreUpdate, (anchor_game_cam, scene_context))
+            .add_systems(PreUpdate, (anchor_game_cam, scene_context, panel_flag))
+            .add_systems(Update, (noclip_sync.after(vr_menu_system).after(menu_actions), noclip_look.after(ComfortRigSystems)))
+            .add_systems(PostUpdate, vr_fade.before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Update, eye_shot.after(render_frame))
             .add_systems(Update, apply_vr_pad.after(read_pad).after(vr_input_system).after(vr_menu_system).before(step_runtime))
             .add_systems(Update, menu_actions.after(vr_menu_system))
             .add_systems(Update, repair_menu_visual.after(switch_level))
@@ -151,7 +155,7 @@ fn menu_actions(mut events: MessageReader<VrMenuEvent>, mut game: ResMut<Game>, 
                 }
             }
             VrMenuEvent::RenderScale(s) => eprintln!("game: VR render scale {s:.1}x applies at the next start (the swapchain is fixed per session)"),
-            VrMenuEvent::Noclip(on) => eprintln!("game: VR menu noclip {on}: not available in the PC port yet"),
+            VrMenuEvent::Noclip(on) => game_noclip::set(*on),
             _ => {}
         }
     }
@@ -246,23 +250,190 @@ fn fog_to_eyes(mut commands: Commands, cam: Query<Option<Ref<bevy::pbr::Distance
     }
 }
 
+/// VR polish 1: the screen-space passes draw onto the panel (draw_sprites / draw_hud read it).
+fn panel_flag(cfg: Res<HudLayerConfig>) {
+    VR_PANEL.store(cfg.enabled, Ordering::Relaxed);
+}
+
+/// VR polish 1: keep the menu's NOCLIP row in step with F3.
+fn noclip_sync(mut s: ResMut<VrMenuSettings>) {
+    let on = game_noclip::on();
+    if s.noclip != on {
+        s.noclip = on;
+    }
+}
+
+/// VR polish 1: noclip flies along the headset look (game world) while the session runs.
+fn noclip_look(view: Res<ComfortView>) {
+    let look = (session::active() && view.0.eye_rot.is_finite()).then(|| (view.0.eye_rot * Vec3::NEG_Z).to_array());
+    *game_noclip::LOOK.lock().unwrap() = look;
+}
+
+/// Marker of the full-view fade quad.
+#[derive(Component)]
+struct VrFadeQuad;
+
+/// Fade quad distance (m) in front of the head: nearer than the HUD panel (1.8 m) so the fade covers it too.
+const FADE_DISTANCE_M: f32 = 0.3;
+
+/// VR polish 1: a PS2 full-screen fade (draw_hud -> VR_FADE) covers the whole view: a large unlit quad just in
+/// front of the head on the panel render layer (drawn by the eye overlay cameras over the world), instead of a
+/// 34-degree dark rectangle on the panel.
+fn vr_fade(
+    mut commands: Commands,
+    head: Res<HudHeadPose>,
+    root: Query<Entity, With<VrStageRoot>>,
+    mut quad: Query<(&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>), With<VrFadeQuad>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    let fade = *VR_FADE.lock().unwrap();
+    let tf = Transform { translation: head.position + head.rotation * Vec3::new(0.0, 0.0, -FADE_DISTANCE_M), rotation: head.rotation, scale: Vec3::ONE };
+    if let Some((mut t, mut v, m)) = quad.iter_mut().next() {
+        let vis = if fade.is_some_and(|c| c[3] > 0.0) { Visibility::Visible } else { Visibility::Hidden };
+        if *v != vis {
+            *v = vis;
+        }
+        if let Some(c) = fade {
+            if *t != tf {
+                *t = tf;
+            }
+            let want = Color::linear_rgba(c[0], c[1], c[2], c[3].clamp(0.0, 1.0));
+            if mats.get(&m.0).is_some_and(|mm| mm.base_color != want) {
+                if let Some(mut mm) = mats.get_mut(&m.0) {
+                    mm.base_color = want;
+                }
+            }
+        }
+        return;
+    }
+    let Some(r) = root.iter().next() else { return };
+    if fade.is_none() {
+        return;
+    }
+    let mesh = meshes.add(Rectangle::new(4.0, 4.0));
+    let mat = mats.add(StandardMaterial { base_color: Color::NONE, unlit: true, alpha_mode: AlphaMode::Blend, double_sided: true, cull_mode: None, fog_enabled: false, ..default() });
+    commands.spawn((VrFadeQuad, Mesh3d(mesh), MeshMaterial3d(mat), tf, Visibility::Hidden, RenderLayers::layer(HUD_QUAD_RENDER_LAYER), ChildOf(r), Name::new("vr_fade_quad")));
+}
+
+/// Marker of the eye-shot debug cameras.
+#[derive(Component)]
+struct EyeShotCam(EyeRole);
+
+/// Test evidence (VR polish 1): `SCOOBY_VR_EYE_SHOT=<file.png>` saves what the LEFT eye sees (world + HUD panel,
+/// half the eye swapchain size) at OpenXR frames `SCOOBY_VR_EYE_SHOT_AT` (default 300). Two cameras copy the left
+/// eye's game / overlay cameras (pose, projection, layers, fog, display decode) into an offscreen image, so the
+/// capture is the headset view, not the flat window.
+#[allow(clippy::too_many_arguments)]
+fn eye_shot(
+    mut commands: Commands,
+    stats: Res<StereoStats>,
+    mut images: ResMut<Assets<Image>>,
+    eyes: Query<(&EyeView, &Transform, &Projection, &RenderLayers, Option<&bevy::pbr::DistanceFog>), Without<EyeShotCam>>,
+    mut shot_cams: Query<(&EyeShotCam, &mut Transform, &mut Projection), Without<EyeView>>,
+    mut st: Local<(bool, Option<Handle<Image>>, usize)>,
+) {
+    if st.0 {
+        return;
+    }
+    let Some(path) = std::env::var_os("SCOOBY_VR_EYE_SHOT") else {
+        st.0 = true;
+        return;
+    };
+    let ats = shot_frames("SCOOBY_VR_EYE_SHOT_AT");
+    let Some(&at) = ats.get(st.2) else {
+        st.0 = true;
+        return;
+    };
+    // the cameras are spawned with the eyes (same frame as their display decode): growing the decode pass's
+    // camera count later trips a wgpu dynamic-offset validation error
+    let left = |role: EyeRole| eyes.iter().find(|(ev, ..)| ev.eye == 0 && ev.role == role);
+    let (Some(game), Some(over)) = (left(EyeRole::Game), left(EyeRole::Overlay)) else { return };
+    if st.1.is_none() {
+        let (w, h) = (scooby_recomp::vr::stereo::EYE_SIZE.0 / 2, scooby_recomp::vr::stereo::EYE_SIZE.1 / 2);
+        let mut img = Image::new_target_texture(w, h, TextureFormat::Rgba8UnormSrgb, None);
+        img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        let hnd = images.add(img);
+        for (role, order, src) in [(EyeRole::Game, 50isize, game), (EyeRole::Overlay, 51, over)] {
+            let clear = if role == EyeRole::Game { bevy::camera::ClearColorConfig::Default } else { bevy::camera::ClearColorConfig::None };
+            let mut c = commands.spawn((
+                Camera3d::default(),
+                Camera { order, clear_color: clear, ..default() },
+                bevy::camera::RenderTarget::Image(hnd.clone().into()),
+                src.2.clone(),
+                Msaa::Sample4,
+                bevy::core_pipeline::tonemapping::Tonemapping::None,
+                src.3.clone(),
+                *src.1,
+                EyeShotCam(role),
+                scooby_recomp::vr::hud_layer::HudRouteExcluded,
+            ));
+            if let Some(f) = src.4 {
+                c.insert(f.clone());
+            }
+            if role == EyeRole::Overlay && scooby_recomp::engine::gfx::bevy_adapter::display_space() {
+                c.insert(game_fx::DisplayDecode::default());
+            }
+        }
+        st.1 = Some(hnd);
+        return;
+    }
+    for (sc, mut t, mut p) in &mut shot_cams {
+        let src = if sc.0 == EyeRole::Game { game } else { over };
+        *t = *src.1;
+        *p = src.2.clone();
+    }
+    if stats.xr_frames < at {
+        return;
+    }
+    let path = shot_path(&path, at, ats.len());
+    st.2 += 1;
+    eprintln!("game: VR left-eye screenshot -> {} (OpenXR frame {})", path.display(), stats.xr_frames);
+    commands.spawn(Screenshot::image(st.1.clone().unwrap())).observe(save_to_disk(path));
+}
+
+/// `SCOOBY_VR_*_SHOT_AT`: comma-separated OpenXR frames (default 300), ascending.
+fn shot_frames(var: &str) -> Vec<u64> {
+    let mut v: Vec<u64> = std::env::var(var).ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    if v.is_empty() {
+        v.push(300);
+    }
+    v.sort_unstable();
+    v
+}
+
+/// one frame: the path as given; several: `<stem>_f<frame>.<ext>`
+fn shot_path(path: &std::ffi::OsStr, at: u64, n: usize) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(path);
+    if n <= 1 {
+        return p;
+    }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "shot".into());
+    let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
+    p.with_file_name(format!("{stem}_f{at}.{ext}"))
+}
+
 /// Test evidence: `SCOOBY_VR_HUD_SHOT=<file.png>` saves the HUD panel image once, at OpenXR frame
 /// `SCOOBY_VR_HUD_SHOT_AT` (default 300).
-fn hud_shot(mut commands: Commands, stats: Res<StereoStats>, target: Option<Res<HudTarget>>, mut done: Local<bool>) {
-    if *done {
+fn hud_shot(mut commands: Commands, stats: Res<StereoStats>, target: Option<Res<HudTarget>>, mut done: Local<(bool, usize)>) {
+    if done.0 {
         return;
     }
     let Some(path) = std::env::var_os("SCOOBY_VR_HUD_SHOT") else {
-        *done = true;
+        done.0 = true;
         return;
     };
-    let at: u64 = std::env::var("SCOOBY_VR_HUD_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let ats = shot_frames("SCOOBY_VR_HUD_SHOT_AT");
+    let Some(&at) = ats.get(done.1) else {
+        done.0 = true;
+        return;
+    };
     let Some(t) = target else { return };
     if stats.xr_frames < at {
         return;
     }
-    *done = true;
-    let path = std::path::PathBuf::from(path);
+    done.1 += 1;
+    let path = shot_path(&path, at, ats.len());
     eprintln!("game: VR HUD panel screenshot -> {} (OpenXR frame {})", path.display(), stats.xr_frames);
     commands.spawn(Screenshot::image(t.0.clone())).observe(save_to_disk(path));
 }

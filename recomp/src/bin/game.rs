@@ -34,6 +34,20 @@ mod game_route;
 // Wave 2: `--vr` glue (feature `vr` only; the flat build never compiles it)
 #[cfg(feature = "vr")]
 mod game_vr;
+// VR polish 1: PC-port noclip (F3 / in-VR menu, opt-in)
+mod game_noclip;
+
+/// VR polish 1: the screen-space passes draw onto the 4:3 VR HUD panel (set every frame by `game_vr` from the
+/// HUD routing switch; always false on the flat path). The panel is exactly the PS2 4:3 screen, so no Hor+
+/// widening, no letterbox bars, and world-anchored EFSpriteMgr sprites are drawn in the world (eyes), never on
+/// the head-following panel.
+pub(crate) static VR_PANEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn vr_panel() -> bool {
+    VR_PANEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// VR polish 1: colour (linear RGBA) of this frame's full-screen untextured HUD quad (fade), drawn by `game_vr`
+/// over the whole view instead of as a 34-degree rectangle on the panel. None = no fade this frame.
+pub(crate) static VR_FADE: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 use game_settings::args::{Args, parse_args};
 use game_cams::{GameCam, OccSpritesActive, OverlayWidth, STENCIL_LAYER, StencilMask, Target, TexAnimSwap, ViewAspect, apply_aspect, setup_cameras, stencil_occluders, stencil_on, stencil_particles, sub_particles, sync_stencil_cam};
 use game_audio::{AUDIO_GEN, CAP_MOVIE, SpuClip, StreamLoader, audio_device_watch, capture_finish, capture_on, capture_with, headless_audio, play_audio};
@@ -201,6 +215,8 @@ struct Game {
     book: u32,
     /// J9: stand-ins for an unported level camera module (EP1L03A l03_camera), see `CamStandIn`
     cam_standin: Option<CamStandIn>,
+    /// VR polish 1: noclip flight state (game_noclip)
+    noclip: game_noclip::NoclipState,
     max_frames: Option<u32>,
     shots: Option<String>,
     shot_done: HashSet<&'static str>,
@@ -324,6 +340,7 @@ impl Plugin for GamePlugin {
                 give_book: a.give_book || (a.shots.is_some() && a.level == "EP1/L01"),
                 book: BOOK,
                 cam_standin: None,
+                noclip: Default::default(),
                 max_frames: a.frames,
                 shots: a.shots.clone(),
                 shot_done: HashSet::new(),
@@ -365,7 +382,8 @@ impl Plugin for GamePlugin {
             .init_resource::<game_input::ActivePad>()
             .add_systems(Startup, setup_cameras)
             .add_systems(PreUpdate, game_input::keyscript.after(bevy::input::InputSystems).run_if(|| game_input::keyscript_on()))
-            .add_systems(Update, (switch_level, poll_load, read_pad, toggle_fullscreen, cursor_visibility, step_runtime, pad_rumble, movie_present, render_frame, apply_aspect, play_audio, shots_and_exit).chain());
+            .add_systems(Update, (switch_level, poll_load, read_pad, toggle_fullscreen, cursor_visibility, step_runtime, pad_rumble, movie_present, render_frame, apply_aspect, play_audio, shots_and_exit).chain())
+            .add_systems(Update, noclip_keys.before(step_runtime));
         // P37 R4: GAME_PROF main-world time per update (First..Last); the rest of an update gap is the
         // render world (extract/prepare/queue/submit) + present
         app.add_systems(First, || {
@@ -650,6 +668,13 @@ fn read_pad(keys: Res<ButtonInput<KeyCode>>, mut host: game_input::HostPad, mut 
 }
 
 /// P24: F11 toggles borderless fullscreen (PC convenience, no game-side effect; not Alt+Enter: Enter = START).
+/// VR polish 1: F3 toggles noclip (desktop and VR).
+fn noclip_keys(keys: Option<Res<ButtonInput<KeyCode>>>) {
+    if keys.is_some_and(|k| k.just_pressed(KeyCode::F3)) {
+        game_noclip::toggle();
+    }
+}
+
 fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut windows: Query<&mut Window>) {
     if !keys.just_pressed(KeyCode::F11) {
         return;
@@ -768,6 +793,84 @@ fn autoplay_pad(g: &mut Game, f: u32) -> PadState {
 
 // ---------------------------------------------------------------------------------------------
 // runtime stepping
+
+/// VR polish 1 (game_noclip): before the logic frame. Active = toggle on, level loaded, episode level.
+fn noclip_pre(g: &mut Game, pad: PadState) -> PadState {
+    let active = game_noclip::on() && g.loaded && scooby_recomp::engine::input::host::episode_level(&g.level);
+    if !active {
+        if g.noclip.pos.take().is_some() {
+            // switched off (or left the level): keep the fall guard until the hero has landed
+            g.noclip.off_frames = Some(0);
+            g.noclip.landed = 0;
+            g.noclip.partner = None;
+        }
+        return pad;
+    }
+    let lead = leader(g);
+    if g.noclip.pos.is_none() || g.noclip.leader != lead {
+        let Some(p) = pos_of(g, lead) else { return pad };
+        let o = g.e.rt.game_buffers.get(&0).map(|b| g.e.mem.r32(b.0 + 0xc)).unwrap_or(0);
+        g.noclip.partner = if o != 0 && o != lead { pos_of(g, o).map(|q| (o, [q[0] - p[0], q[1] - p[1], q[2] - p[2]])) } else { None };
+        g.noclip.pos = Some(p);
+        g.noclip.leader = lead;
+        g.noclip.off_frames = None;
+    }
+    let (paused, cut) = {
+        let p = g.rt.particles.lock().unwrap();
+        (p.world.paused, p.cutscene.as_ref().is_some_and(|c| c.flags & 1 != 0))
+    };
+    if paused || cut {
+        // menus / cut-scenes: hold only, the pad is theirs
+        return pad;
+    }
+    let look = game_noclip::LOOK.lock().unwrap().map(Vec3::from_array).or_else(|| g.rt.gfx.cameras.cameras.iter().flatten().next().map(|c| Vec3::from_array(c.ltm.at))).unwrap_or(Vec3::NEG_Z);
+    let p = game_noclip::step(Vec3::from_array(g.noclip.pos.unwrap()), look, &pad, g.raw_dt);
+    g.noclip.pos = Some(p.to_array());
+    game_noclip::game_pad(pad)
+}
+
+/// VR polish 1 (game_noclip): after the logic frame: put the leader (and partner) back at the held position,
+/// zero velocity (no gravity, no collision push-out, no fall death); release the fall guard once landed.
+fn noclip_post(g: &mut Game) {
+    use scooby_recomp::engine::{APIgameobj, APIphysic, NOCLIP_GUARD};
+    use std::sync::atomic::Ordering;
+    if let Some(p) = g.noclip.pos.filter(|_| game_noclip::on()) {
+        let sp = g.e.mem.sp();
+        let w = g.e.mem.alloca(0x10);
+        let put = |g: &mut Game, uid: u32, q: [f32; 3]| {
+            for (k, c) in q.iter().enumerate() {
+                g.e.mem.w32(w + 4 * k as u32, c.to_bits());
+            }
+            APIgameobj::SetTranslation(&mut g.e, uid, w);
+            APIphysic::SetVelocity(&mut g.e, uid, 0.0, 0.0, 0.0);
+        };
+        put(g, g.noclip.leader, p);
+        if let Some((o, d)) = g.noclip.partner {
+            put(g, o, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
+        }
+        g.e.mem.set_sp(sp);
+        NOCLIP_GUARD.store(true, Ordering::Relaxed);
+        return;
+    }
+    if g.noclip.off_frames.is_some() {
+        let lead = leader(g);
+        let sp = g.e.mem.sp();
+        let v = g.e.mem.alloca(0x10);
+        for k in 0..3 {
+            g.e.mem.w32(v + 4 * k, 0);
+        }
+        APIphysic::GetVelocity(&mut g.e, lead, v);
+        let vy = f32::from_bits(g.e.mem.r32(v + 4));
+        g.e.mem.set_sp(sp);
+        let keep = game_noclip::guard_after_off(&mut g.noclip, vy.is_finite().then_some(vy));
+        NOCLIP_GUARD.store(keep || game_noclip::on(), Ordering::Relaxed);
+        if !keep {
+            eprintln!("game: noclip fall guard released at frame {}", g.steps);
+        }
+    } else if !game_noclip::on() && scooby_recomp::engine::noclip_guard() {
+        NOCLIP_GUARD.store(false, Ordering::Relaxed);
+    }
+}
 
 fn leader(g: &Game) -> u32 {
     let l = g.e.rt.game_buffers.get(&0).map(|b| g.e.mem.r32(b.0 + 8)).unwrap_or(0);
@@ -933,6 +1036,8 @@ fn one_frame_inner(g: &mut Game) {
     // P34: the PC Settings page of the pause Options menu takes the pad while open
     let mut pad = pad;
     game_settings::page_input(&mut game_settings::PAGE.lock().unwrap(), &mut pad);
+    // VR polish 1: noclip flight (game_noclip): moves the held position, hides the flight controls from the game
+    let pad = noclip_pre(g, pad);
     g.rt.particles.lock().unwrap().devices.SetPadState(0, pad);
     let Game { e, rt, .. } = g;
     // P22 R23: EFAnimationMgr::PlayHAnim poses the hierarchy at once: re-pose the objects the input
@@ -946,6 +1051,7 @@ fn one_frame_inner(g: &mut Game) {
     }
     let Game { e, rt, .. } = g;
     cutscene_update(e, rt);
+    noclip_post(g);
     let Game { rt, .. } = g;
     // P33 R4: the old far >= 500 floor (stand-in from before the camera zone code was ported) is
     // off: GAME_NO_FAR probe of all 31 levels, frames 60..420, every camera far set by
@@ -1531,7 +1637,21 @@ fn draw_hud(world: &mut World, cmds: &[scooby_recomp::engine::hud::HudDrawCmd], 
     }
     let (w, h) = (SCREEN.0 as f32, SCREEN.1 as f32);
     let depth = hud_depths(cmds);
+    let vr = vr_panel();
+    let mut vr_fade: Option<[f32; 4]> = None;
     for (n, c) in cmds.iter().enumerate() {
+        // VR polish 1: on the VR panel, untextured full-screen quads (fades) cover the whole view (game_vr) and
+        // the cut-scene letterbox bars are dropped (the headset view has no PS2 frame to letterbox)
+        if vr && matches!(c.tex, HudTex::None) {
+            match vr_hud_quad_kind(&c.pos, &c.colors, w, h) {
+                VrHudQuad::Fade(col) => {
+                    vr_fade = Some(col);
+                    continue;
+                }
+                VrHudQuad::LetterboxBar => continue,
+                VrHudQuad::Keep => {}
+            }
+        }
         let name = match &c.tex {
             HudTex::None => None,
             HudTex::Texture(t) => Some(t.clone()),
@@ -1562,7 +1682,7 @@ fn draw_hud(world: &mut World, cmds: &[scooby_recomp::engine::hud::HudDrawCmd], 
         // the whole frame on the PS2. The HUD camera is the centred 4:3 rect, so in Hor+ the side
         // strips get the quad's parts outside [0, w] on the full-width overlay camera (PS2 px units).
         // The centre stays the HUD camera's own draw (unchanged); in 4:3 nothing is added.
-        let ow = world.get_resource::<OverlayWidth>().map_or(w, |o| o.0);
+        let ow = if vr { w } else { world.get_resource::<OverlayWidth>().map_or(w, |o| o.0) };
         let (x0, x1) = c.pos.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
         if matches!(c.tex, HudTex::None) && ow > w + 0.5 && x0 <= 0.5 && x1 >= w - 0.5 {
             let (l, r) = (w * 0.5 - ow * 0.5, w * 0.5 + ow * 0.5);
@@ -1583,6 +1703,44 @@ fn draw_hud(world: &mut World, cmds: &[scooby_recomp::engine::hud::HudDrawCmd], 
             }
         }
     }
+    *VR_FADE.lock().unwrap() = if vr { vr_fade } else { None };
+}
+
+/// VR polish 1: what an untextured HUD quad is on the VR panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum VrHudQuad {
+    /// keep it on the panel
+    Keep,
+    /// covers the whole PS2 screen: a fade of this linear RGBA colour over the whole view
+    Fade([f32; 4]),
+    /// a dark band across the full width touching the top or bottom edge (cut-scene letterbox bar)
+    LetterboxBar,
+}
+
+/// Pure (VR polish 1): classify an untextured HUD quad by its PS2 screen rect (`w` x `h` units) and colours.
+pub(crate) fn vr_hud_quad_kind(pos: &[[f32; 2]; 4], colors: &[[u8; 4]; 4], w: f32, h: f32) -> VrHudQuad {
+    let (x0, x1, y0, y1) = pos.iter().fold((f32::MAX, f32::MIN, f32::MAX, f32::MIN), |(a, b, c, d), p| (a.min(p[0]), b.max(p[0]), c.min(p[1]), d.max(p[1])));
+    let full_w = x0 <= 0.5 && x1 >= w - 0.5;
+    if !full_w {
+        return VrHudQuad::Keep;
+    }
+    let col = colors.iter().map(|&k| rwrgba_to_linear(k)).fold([0.0f32; 4], |a, c| [a[0] + c[0] * 0.25, a[1] + c[1] * 0.25, a[2] + c[2] * 0.25, a[3] + c[3] * 0.25]);
+    if y0 <= 0.5 && y1 >= h - 0.5 {
+        return VrHudQuad::Fade(col);
+    }
+    let dark = col[0].max(col[1]).max(col[2]) < 0.1;
+    let edge = y0 <= 0.5 || y1 >= h - 0.5;
+    let band = (y1 - y0) < h * 0.4;
+    if dark && edge && band { VrHudQuad::LetterboxBar } else { VrHudQuad::Keep }
+}
+
+/// World point of an EFSpriteMgr screen vertex (inverse of RenderBatchNormal's projection: px = x/(rz*W) =
+/// 0.5cz - 0.5cx/vw0, py likewise with H, vw1) with the RW camera `ltm` / view window `vw`.
+fn sprite_unproject(ltm: &DTMatrix, vw: [f32; 2], x: f32, y: f32, recip_z: f32, w: f32, h: f32) -> [f32; 3] {
+    let cz = 1.0 / recip_z;
+    let cx = (0.5 * cz - x / (recip_z * w)) * 2.0 * vw[0];
+    let cy = (0.5 * cz - y / (recip_z * h)) * 2.0 * vw[1];
+    [0, 1, 2].map(|k| ltm.pos[k] + ltm.right[k] * cx + ltm.up[k] * cy + ltm.at[k] * cz)
 }
 
 fn alpha_for_gs(code: Option<u32>) -> AlphaMode {
@@ -1613,11 +1771,14 @@ fn draw_sprites(world: &mut World, sprites: &[(u32, SpritePass, Vec<SpriteDraw>)
         world.init_resource::<GfxCache>();
     }
     let (w, h) = (SCREEN.0 as f32, SCREEN.1 as f32);
-    let ow = world.get_resource::<OverlayWidth>().map_or(w, |o| o.0).max(w);
+    // VR polish 1: on the VR panel every EFSpriteMgr sprite is world-anchored (EFSprite::screen is never set):
+    // drawn in the world for the eyes (layer 0), never on the head-following 4:3 panel, and no Hor+ widening
+    let vr = vr_panel();
+    let ow = if vr { w } else { world.get_resource::<OverlayWidth>().map_or(w, |o| o.0).max(w) };
     let mut n = 0;
     // P33 R3: sprite occlusion test on (GAME_SPRITE_OCC=0: drawn without it, the pre-R3 behaviour)
     let occ_mask = if std::env::var("GAME_SPRITE_OCC").is_ok_and(|v| v == "0") { None } else { world.get_resource::<StencilMask>().map(|m| m.0.clone()) };
-    let any_occ = occ_mask.is_some() && cam.is_some() && sprites.iter().any(|(_, _, ds)| ds.iter().any(|d| matches!(d, SpriteDraw::Occluded(_))));
+    let any_occ = !vr && occ_mask.is_some() && cam.is_some() && sprites.iter().any(|(_, _, ds)| ds.iter().any(|d| matches!(d, SpriteDraw::Occluded(_))));
     world.insert_resource(OccSpritesActive(any_occ));
     if std::env::var_os("GAME_OCC_LOG").is_some() {
         // debug: count of occlusion-tested sprites (logged every 60 draws)
@@ -1633,7 +1794,7 @@ fn draw_sprites(world: &mut World, sprites: &[(u32, SpritePass, Vec<SpriteDraw>)
             // square goes to the stencil-mask camera (game_fx::OccSquare), the sprite reads it back
             // (game_fx::OccRead) and fades with the visible part of the square
             let mut occ_rect: Option<[f32; 4]> = None;
-            if let (SpriteDraw::Occluded(o), Some((ltm, vw)), true) = (d, cam, occ_mask.is_some()) {
+            if let (SpriteDraw::Occluded(o), Some((ltm, vw)), true) = (d, cam, occ_mask.is_some() && !vr) {
                 let sc = scooby_recomp::engine::gfx::sprite::SpriteCamera { ltm: *ltm, view_window: vw, near: 0.0, far: 0.0, width: w as i32, height: h as i32, z_scale: 0.0, z_shift: 0.0 };
                 let q = o.SampleQuad(&sc);
                 let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
@@ -1648,14 +1809,9 @@ fn draw_sprites(world: &mut World, sprites: &[(u32, SpritePass, Vec<SpriteDraw>)
             let mut world_pos: Option<Vec<[f32; 3]>> = None;
             let (tex, blend, verts): (Option<String>, Option<u32>, Vec<([f32; 3], [f32; 2], [f32; 4])>) = match d {
                 SpriteDraw::Batch(b) => {
-                    if let (Some((ltm, vw)), false) = (cam, b.ztest_off) {
+                    if let (Some((ltm, vw)), false) = (cam, b.ztest_off && !vr) {
                         // inverse of: px = x/(rz*W) = 0.5cz - 0.5cx/vw0 (py likewise with H, vw1)
-                        world_pos = Some(b.verts.iter().map(|v| {
-                            let cz = 1.0 / v.recip_z;
-                            let cx = (0.5 * cz - v.x / (v.recip_z * w)) * 2.0 * vw[0];
-                            let cy = (0.5 * cz - v.y / (v.recip_z * h)) * 2.0 * vw[1];
-                            [0, 1, 2].map(|k| ltm.pos[k] + ltm.right[k] * cx + ltm.up[k] * cy + ltm.at[k] * cz)
-                        }).collect());
+                        world_pos = Some(b.verts.iter().map(|v| sprite_unproject(ltm, vw, v.x, v.y, v.recip_z, w, h)).collect());
                     }
                     (b.texture.clone(), b.blend, b.verts.iter().map(|v| ([v.x, v.y, v.z], [v.u, v.v], v.rgba)).collect())
                 }
@@ -1663,6 +1819,10 @@ fn draw_sprites(world: &mut World, sprites: &[(u32, SpritePass, Vec<SpriteDraw>)
                     let r = o.rect;
                     let c = [o.rgba[0] as f32, o.rgba[1] as f32, o.rgba[2] as f32, o.rgba[3] as f32];
                     let q = [([r[0], r[1], o.z], [0., 0.]), ([r[2], r[1], o.z], [1., 0.]), ([r[2], r[3], o.z], [1., 1.]), ([r[0], r[1], o.z], [0., 0.]), ([r[2], r[3], o.z], [1., 1.]), ([r[0], r[3], o.z], [0., 1.])];
+                    // VR polish 1: in the world, depth-tested by the eyes (replaces the screen-space occlusion sample)
+                    if let (Some((ltm, vw)), true, true) = (cam, vr, o.recip_z > 0.0) {
+                        world_pos = Some(q.iter().map(|(p, _)| sprite_unproject(ltm, vw, p[0], p[1], o.recip_z, w, h)).collect());
+                    }
                     (o.texture.clone(), o.blend, q.iter().map(|(p, uv)| (*p, *uv, c)).collect())
                 }
             };
@@ -2820,3 +2980,43 @@ fn movie_present(world: &mut World) {
     });
 }
 
+#[cfg(test)]
+mod vr_polish_tests {
+    use super::*;
+
+    fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> [[f32; 2]; 4] {
+        [[x0, y0], [x0, y1], [x1, y0], [x1, y1]]
+    }
+
+    #[test]
+    fn vr_letterbox_bars_and_fades() {
+        let (w, h) = (SCREEN.0 as f32, SCREEN.1 as f32);
+        let black = [[0, 0, 0, 255]; 4];
+        // cut-scene bars (wider than the frame, top / bottom): dropped
+        assert_eq!(vr_hud_quad_kind(&rect(-160.0, 0.0, 800.0, 56.0), &black, w, h), VrHudQuad::LetterboxBar);
+        assert_eq!(vr_hud_quad_kind(&rect(0.0, 392.0, 640.0, 448.0), &black, w, h), VrHudQuad::LetterboxBar);
+        // full-screen fade: whole-view tint with its colour
+        match vr_hud_quad_kind(&rect(0.0, 0.0, 640.0, 448.0), &[[0, 0, 0, 128]; 4], w, h) {
+            VrHudQuad::Fade(c) => assert!(c[0] < 1e-6 && (c[3] - 128.0 / 255.0).abs() < 0.02, "{c:?}"),
+            k => panic!("{k:?}"),
+        }
+        // HUD art stays on the panel: a narrow box, a bright full-width banner, a mid-screen dark band
+        assert_eq!(vr_hud_quad_kind(&rect(20.0, 20.0, 200.0, 60.0), &black, w, h), VrHudQuad::Keep);
+        assert_eq!(vr_hud_quad_kind(&rect(0.0, 0.0, 640.0, 40.0), &[[255, 255, 255, 255]; 4], w, h), VrHudQuad::Keep);
+        assert_eq!(vr_hud_quad_kind(&rect(0.0, 200.0, 640.0, 240.0), &black, w, h), VrHudQuad::Keep);
+    }
+
+    #[test]
+    fn sprite_unproject_inverts_the_sprite_projection() {
+        // camera at (1,2,3) looking down +z (RW: right, up, at)
+        let ltm = DTMatrix { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], at: [0.0, 0.0, 1.0], pos: [1.0, 2.0, 3.0] };
+        let vw = [0.5, 0.375];
+        let (w, h) = (640.0, 448.0);
+        // screen centre at depth 10 = 10 units along at
+        let rz = 0.1;
+        let x = 0.5 * 10.0 * rz * w; // px = x / (rz * W) = 0.5 cz at the centre
+        let y = 0.5 * 10.0 * rz * h;
+        let p = sprite_unproject(&ltm, vw, x, y, rz, w, h);
+        assert!((p[0] - 1.0).abs() < 1e-4 && (p[1] - 2.0).abs() < 1e-4 && (p[2] - 13.0).abs() < 1e-4, "{p:?}");
+    }
+}

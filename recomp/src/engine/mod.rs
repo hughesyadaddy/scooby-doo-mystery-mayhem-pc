@@ -112,6 +112,15 @@ impl std::ops::DerefMut for Engine {
 
 /// Object id meaning "the object whose logic is running" (EFWorld::GetGameObject).
 pub const SELF: u32 = 0x2a00_0000;
+
+/// PC-port noclip guard (not in the original; the game binary sets it while its opt-in noclip is on and until the
+/// hero has landed after it): the hero fall test (`heroDoTestForOnFloor`) never reports a deadly fall. Courage is
+/// never touched by it.
+pub static NOCLIP_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// See [`NOCLIP_GUARD`].
+pub fn noclip_guard() -> bool {
+    NOCLIP_GUARD.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub mod particle;
 pub mod waypoint;
 pub mod nav;
