@@ -65,5 +65,65 @@ pub const EP3_ROUTE: &[(&str, &str, &str)] = &[
     ("EP3/L05", "f 30; gw 2a00001f 200; gw 2a000020 200; gw 2a000021 200; f 100; bookgs 3000 2a00009e 0f; gnear wisps 900 40; gw 2a000019 300; bookgs 3000 2a00009f 0f; gnear wisps 900 40; gw 2a00002b 300; gw 2a00002c 300; gw 2a00002d 300; bookgs 3000 2a0000a0 0f; gnear wisps 900 40; gw 2a000022 300; gw 2a000023 300; gw 2a000024 300; bookgs 3000 2a0000a1 0f; gnear wisps 900 40; gw 2a000025 300; gw 2a000026 300; gw 2a000027 300; bookgs 3000 2a0000a2 0f; gnear wisps 900 40; gw 2a000028 300; gw 2a000029 300; gw 2a00002a 300; bookgs 3000 2a0000a3 0f; gnear wisps 900 40; gw 2a000022 300; gw 2a000023 300; gw 2a000024 300; gw 2a000028 400; gw 2a00002a 300; bookgb 4000 2a00009d 0f; f 600", "LOADER"),
 ];
 
+/// G3 (Wave 1) zero-fake guard: the step verbs that write game state or move the hero/objects instead of playing
+/// (`m` SendMessageTo, `g`/`gor` game-buffer writes, `l` local writes, `warp`/`wxyz`/`put` teleports, `press`/`c`/`cw`/
+/// `farm` scripted pickups and hot-spot warps, `book` = warp onto the monster). None may appear in the EP3 chain.
+/// Conditional wrappers (`until`.., `if`..) are peeled so a fake inside a body is caught too.
+/// US disc status (G3, 2026-12-11, `all` harness from a TITLE EP3-select start GB2+0 0x1f, no carry): EP3/L02 -> L03
+/// f25752 and EP3/L03 -> L04 f18500 standalone; EP3/L01/L04/L05 need the real EP2-end carry (book power 0 on an
+/// empty carry: no wisps in the L01 start hub, so the poltergeist captures 0x132/0x133 never hook). game.exe headless:
+/// all six EP3 packs (L01..L05, L09) boot and run 600 frames.
+pub const FAKE_VERBS: &[&str] = &["m", "g", "gor", "l", "warp", "wxyz", "put", "press", "c", "cw", "farm", "book"];
+
+/// The verbs of every (sub-)step of a route, with the conditional wrappers peeled.
+pub fn route_verbs(route: &str) -> Vec<String> {
+    let wrap = |w: &str| -> Option<usize> {
+        Some(match w {
+            "until" | "untilg" => 4,
+            "untild" => 3,
+            "untilf" | "untilp" => 5,
+            "ifns" | "ifad" | "ifca" | "ifem" => 1,
+            "iflc" | "ifnlc" => 0,
+            "ifnear" | "ifpw" => 2,
+            _ => return None,
+        })
+    };
+    let mut out = vec![];
+    for st in route.split([';', ',', '|']) {
+        let mut w: Vec<&str> = st.split_whitespace().collect();
+        while let Some(n) = w.first().and_then(|v| wrap(v)) {
+            w.drain(..(n + 1).min(w.len()));
+        }
+        if let Some(v) = w.first() {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod g3_zero_fakes {
+    use super::*;
+
+    #[test]
+    fn ep3_chain_has_no_fake_steps() {
+        let mut bad = vec![];
+        for (lvl, steps, _) in EP3_ROUTE {
+            for v in route_verbs(steps) {
+                if FAKE_VERBS.contains(&v.as_str()) {
+                    bad.push(format!("{lvl}: `{v}`"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "EP3 fake steps: {bad:?}");
+        assert_eq!(EP3_ROUTE.iter().map(|r| r.0).collect::<Vec<_>>(), ["EP3/L01", "EP3/L02", "EP3/L03", "EP3/L04", "EP3/L05"]);
+        assert_eq!(EP3_ROUTE.last().unwrap().2, "LOADER");
+    }
+
+    #[test]
+    fn route_verbs_peels_wrappers() {
+        assert_eq!(route_verbs("f 30; until 2a0000ca 1c 63 1 goto 1 2 3, m 2a00013d df 0; ifns 0 g 2 0 3f"), ["f", "goto", "m", "g"]);
+    }
+}
 /// not a real binary: cargo auto-discovers every src/bin/*.rs as a bin target
 fn main() {}
