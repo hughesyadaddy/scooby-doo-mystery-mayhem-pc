@@ -254,6 +254,12 @@ impl ComfortRig {
         self.has_recentered = true;
     }
 
+    /// The recentred head yaw (rad) and position (meters): the tracking-space recenter VR-A's eyes apply
+    /// (`stereo::VrRigPose::recenter_from`).
+    pub fn recenter_pose(&self) -> (f32, Vec3) {
+        (self.recenter_yaw, self.recenter_pos)
+    }
+
     /// Head pose relative to the recentred origin (rotation, offset in meters).
     pub fn head_local(&self, hmd_pos: Vec3, hmd_rot: Quat) -> (Vec3, Quat) {
         let inv = Quat::from_rotation_y(-self.recenter_yaw);
@@ -499,6 +505,11 @@ pub struct ComfortView(pub ComfortOutput);
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct VrPause(pub PauseOutput);
 
+/// The set [`comfort_rig_system`] runs in (Wave 2: the game binary orders it after its camera update, so the rig
+/// sees this frame's game camera).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ComfortRigSystems;
+
 /// Comfort rig + headset pause (adds [`VrInputPlugin`] if missing). Order per Update:
 /// `headset_pause_system` -> `vr_input_system` -> `comfort_rig_system`.
 pub struct VrComfortPlugin;
@@ -518,7 +529,7 @@ impl Plugin for VrComfortPlugin {
             .init_resource::<HeadsetPauseState>()
             .init_resource::<ComfortView>()
             .init_resource::<VrPause>()
-            .add_systems(Update, (headset_pause_system.before(vr_input_system), comfort_rig_system.after(vr_input_system)));
+            .add_systems(Update, (headset_pause_system.before(vr_input_system), comfort_rig_system.after(vr_input_system).in_set(ComfortRigSystems)));
     }
 }
 
