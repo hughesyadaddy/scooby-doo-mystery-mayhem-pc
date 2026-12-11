@@ -58,6 +58,7 @@ mod engine_x2;
 mod engine_x3;
 mod engine_x4;
 mod ep1_chain;
+mod ep4_us_disc;
 mod p20_crawl;
 mod p20_probe;
 mod input_host;

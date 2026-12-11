@@ -3,7 +3,12 @@
 
 /// The disc image (hard link in the worktree root). P20 R51: anchored at CARGO_MANIFEST_DIR (recomp/) so a
 /// test binary started from another cwd still finds it (was "../Scooby…" relative to the cwd).
-pub const ISO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../Scooby Doo Mystery Mayhem.ISO");
+/// Wave 0 follow-up: a build-time `SCOOBY_ISO` (e.g. the US disc read in place from the NAS share) overrides it, so the
+/// ISO-gated tests (p17 chains, ...) run in a worktree without a hard link (cargo rebuilds when the variable changes).
+pub const ISO: &str = match option_env!("SCOOBY_ISO") {
+    Some(p) => p,
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../Scooby Doo Mystery Mayhem.ISO"),
+};
 
 /// P20 R51: long ISO-gated tests: false (and a loud SKIP line on stderr) when the ISO is missing, instead of
 /// silently passing
