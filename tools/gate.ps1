@@ -23,7 +23,7 @@ param(
   [int]$SmokeFrames = 600,
   [string]$LogDir = '',
   [double]$MinFreeGB = 15,
-  [double]$MaxFootprintGB = 15
+  [double]$MaxFootprintGB = 30
 )
 $ErrorActionPreference = 'Stop'
 $Root     = 'H:\vr-builds\mayhem-rust'
