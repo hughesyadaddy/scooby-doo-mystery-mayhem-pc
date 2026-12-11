@@ -17,6 +17,7 @@ pub mod sbh;
 pub mod sound3d;
 pub mod spu;
 pub mod stream;
+pub mod streamio;
 pub mod tables;
 pub mod vag;
 pub mod wav;

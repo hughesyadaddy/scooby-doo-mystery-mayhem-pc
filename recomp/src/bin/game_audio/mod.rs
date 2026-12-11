@@ -1,36 +1,197 @@
 //! Wave 0 split of game.rs: audio (EFNewAudioMgr voices -> Bevy audio entities, STREAM loader, capture,
-//! device watch). Moved verbatim from game.rs (zero behavioural change).
+//! device watch). Moved verbatim from game.rs (zero behavioural change); Shard A: STREAM loader
+//! rewritten (prefetch, prioritised parallel reads, partial-data playback, no dropped voices).
 #[allow(unused_imports)]
 use crate::*;
+use scooby_recomp::engine::audio::streamio::{self, StreamInfo, StreamPool};
 // ---------------------------------------------------------------------------------------------
 // audio: EFNewAudioMgr voices -> Bevy audio entities (SPU2 replacement, see audio/bevy_adapter)
 
-/// J7: STREAM bank (VAG) loader thread: the IOP streamed STREAM\..\*.VAG from the disc while the
-/// voice played (SOUND_PlayStream); here the file is read on a worker thread (no I/O in systems)
-/// and the voice starts once its bytes arrived; A3: the ADPCM is decoded incrementally while the
-/// voice plays (spu::AdpcmStream via stream::load_stream_adpcm), keeping the SPU loop points.
+/// J7: STREAM bank (VAG / INT) loader. Shard A: was one serial thread reading each file whole
+/// before the voice could start (over a NAS disc a music .INT took seconds, the voice lines queued
+/// behind it ran out their mgr length unheard, and a failed read was cached as failed for good).
+/// Now (engine::audio::streamio): the level's stream bank is prefetched at level load on a small
+/// reader pool (short files whole, long ones a pre-buffer), a keyed-on voice's file is read with
+/// priority, long streams start from partial data while the rest streams in, and a voice whose
+/// data is not in yet is held in the mgr (`EFNewAudioMgr::stream_hold`, clock stopped) instead of
+/// dropped. Every stream voice start / miss is logged (`stream: voice start` / `stream: voice MISS`).
 pub(crate) struct StreamLoader {
-    pub(crate) req: std::sync::mpsc::Sender<scooby_recomp::engine::audio::mgr::Voice>,
-    pub(crate) done: Mutex<Receiver<(String, Option<(u32, std::sync::Arc<[u8]>)>)>>,
-    /// path -> (rate, ADPCM body); None = requested / failed
-    pub(crate) cache: HashMap<String, Option<(u32, std::sync::Arc<[u8]>)>>,
+    pool: std::sync::Arc<std::sync::OnceLock<Option<StreamPool>>>,
+    /// stream bank names the prefetch ran for ("" = not yet for this level)
+    sig: String,
+    /// serial -> stream voice waiting for its data
+    pending: HashMap<u32, StreamWait>,
+    /// serials already keyed on / given up (one log line and count each)
+    started: HashSet<u32>,
+    missed: HashSet<u32>,
+    /// highest mgr serial seen (a smaller one = a new level's mgr)
+    last_serial: u32,
+    /// play_audio ran while no level was loaded (level change): reset the per-level state
+    pub(crate) level_gap: bool,
+}
+
+struct StreamWait {
+    path: String,
+    since: std::time::Instant,
+    frame: u32,
+    ev: u32,
+    retries: u32,
+    last_try: std::time::Instant,
+}
+
+/// Shard A: stream voice counters for the whole run (summary at exit / in each start line)
+pub(crate) static STREAM_VOICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static STREAM_MUSIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static STREAM_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// a stream voice waiting longer than this for its data is given up (logged as a miss)
+const STREAM_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// reader threads (the NAS serves parallel ranged reads; one urgent voice never waits on music)
+const STREAM_WORKERS: usize = 3;
+
+enum StreamReady {
+    Go(StreamInfo),
+    Wait,
+    Miss(&'static str),
+}
+
+pub(crate) fn stream_summary() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("voice starts {}, music starts {}, misses {}", STREAM_VOICES.load(Relaxed), STREAM_MUSIC.load(Relaxed), STREAM_MISSES.load(Relaxed))
 }
 
 impl StreamLoader {
     pub(crate) fn new(iso: String) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<scooby_recomp::engine::audio::mgr::Voice>();
-        let (dtx, drx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let Ok(fs) = IsoFs::open(&iso) else { return };
-            for v in rx {
-                let path = v.stream.clone().unwrap_or_default();
-                let r = scooby_recomp::engine::audio::stream::load_stream_adpcm(&v, &mut |p| fs.read(p).ok());
-                if dtx.send((path, r)).is_err() {
-                    return;
-                }
+        let pool = std::sync::Arc::new(std::sync::OnceLock::new());
+        let p = pool.clone();
+        // the disc index is walked off the main thread (a few directory reads over the network)
+        let _ = std::thread::Builder::new().name("stream-index".into()).spawn(move || {
+            let r = StreamPool::open(&iso, STREAM_WORKERS);
+            match &r {
+                Ok(_) => eprintln!("stream: reader pool ready ({STREAM_WORKERS} threads) on {iso}"),
+                Err(e) => eprintln!("stream: disc index failed ({e}) on {iso}: stream voices / music disabled"),
             }
+            let _ = p.set(r.ok());
         });
-        StreamLoader { req: tx, done: Mutex::new(drx), cache: HashMap::new() }
+        StreamLoader { pool, sig: String::new(), pending: HashMap::new(), started: HashSet::new(), missed: HashSet::new(), last_serial: 0, level_gap: false }
+    }
+
+    fn pool(&self) -> Option<&StreamPool> {
+        self.pool.get().and_then(|p| p.as_ref())
+    }
+
+    /// Level change: the new mgr hands out serials from 1 again.
+    fn reset_level(&mut self) {
+        for (s, w) in self.pending.drain() {
+            eprintln!("stream: voice serial {s} ev {:#x} {} still loading at level change (not counted)", w.ev, w.path);
+        }
+        self.started.clear();
+        self.missed.clear();
+        self.sig.clear();
+        self.last_serial = 0;
+        self.level_gap = false;
+    }
+
+    /// Level load: queue the level's stream bank files (short ones whole, long ones a pre-buffer)
+    /// and drop the previous level's idle buffers.
+    fn prefetch_level(&mut self, a: &scooby_recomp::engine::audio::mgr::EFNewAudioMgr) {
+        let banks: Vec<&scooby_recomp::engine::audio::bank::SoundBank> = a.banks.iter().flatten().filter(|b| b.sbh.is_stream()).collect();
+        let sig = banks.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join("|");
+        if sig.is_empty() || sig == self.sig {
+            return;
+        }
+        let Some(pool) = self.pool() else { return };
+        let paths: Vec<String> = banks.iter().flat_map(|b| b.sbh.samples.iter().map(|s| scooby_recomp::engine::audio::paths::stream_path(&s.name))).collect();
+        let keep: HashSet<String> = paths.iter().map(|p| streamio::norm(p)).collect();
+        pool.retain(&keep);
+        let (mut n, mut bytes, mut absent) = (0usize, 0usize, 0usize);
+        for p in &keep {
+            match pool.buf(p) {
+                Some(b) => {
+                    let need = streamio::start_need(&b);
+                    bytes += need.saturating_sub(b.filled());
+                    n += 1;
+                    pool.request(p, Some(need), false);
+                }
+                None => absent += 1,
+            }
+        }
+        eprintln!("stream: level prefetch {sig}: {n} files, {} KB queued{}", bytes / 1024, if absent > 0 { format!(", {absent} not on the disc") } else { String::new() });
+        self.sig = sig;
+    }
+
+    /// Header info of a loaded / loading stream (rate, interleaved) for the per-frame gains.
+    fn info(&self, path: &str, rate: u32) -> Option<StreamInfo> {
+        self.pool().and_then(|p| p.buf(path)).and_then(|b| streamio::stream_info(&b, rate))
+    }
+
+    /// Can stream voice `v` key on now?
+    fn ready(&mut self, v: &scooby_recomp::engine::audio::mgr::Voice, path: &str, frame: u32) -> StreamReady {
+        let now = std::time::Instant::now();
+        let w = self.pending.entry(v.serial).or_insert_with(|| StreamWait { path: path.to_string(), since: now, frame, ev: v.event_id, retries: 0, last_try: now });
+        let Some(pool) = self.pool.get() else { return StreamReady::Wait }; // index still being walked
+        let Some(pool) = pool.as_ref() else { return StreamReady::Miss("no disc index") };
+        let Some(b) = pool.request(path, None, true) else { return StreamReady::Miss("file not on the disc") };
+        if b.failed() {
+            if w.retries >= 3 {
+                return StreamReady::Miss("disc read failed");
+            }
+            if now.duration_since(w.last_try).as_millis() >= 1000 || w.retries == 0 {
+                w.retries += 1;
+                w.last_try = now;
+                eprintln!("stream: read of {path} failed; retry {} for voice serial {}", w.retries, v.serial);
+                pool.retry(&b);
+            }
+            return StreamReady::Wait;
+        }
+        if b.filled() >= streamio::start_need(&b) {
+            if let Some(info) = streamio::stream_info(&b, v.sample_rate) {
+                return StreamReady::Go(info);
+            }
+        }
+        if now.duration_since(w.since) > STREAM_WAIT_MAX {
+            return StreamReady::Miss("data not in after 30 s");
+        }
+        StreamReady::Wait
+    }
+
+    fn log_start(&mut self, v: &scooby_recomp::engine::audio::mgr::Voice, info: &StreamInfo, music: bool, frame: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let w = self.pending.remove(&v.serial);
+        if !self.started.insert(v.serial) {
+            return; // re-key after an output device reopen
+        }
+        if music { STREAM_MUSIC.fetch_add(1, Relaxed) } else { STREAM_VOICES.fetch_add(1, Relaxed) };
+        let (ms, f0) = w.map_or((0, frame), |w| (w.since.elapsed().as_millis(), w.frame));
+        let b = &info.view.buf;
+        eprintln!(
+            "stream: {} start f{frame} serial {} ev {:#x} {} rate {} looped {} wait {ms} ms ({} frames) data {}/{} KB [{}]",
+            if music { "music" } else { "voice" }, v.serial, v.event_id, b.path, info.rate, v.looped, frame.saturating_sub(f0), b.filled() / 1024, b.len / 1024, stream_summary()
+        );
+    }
+
+    fn log_miss(&mut self, serial: u32, why: &str, frame: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let w = self.pending.remove(&serial);
+        if !self.missed.insert(serial) {
+            return;
+        }
+        STREAM_MISSES.fetch_add(1, Relaxed);
+        let (path, ev, ms) = w.map_or((String::new(), 0, 0), |w| (w.path, w.ev, w.since.elapsed().as_millis()));
+        eprintln!("stream: voice MISS f{frame} serial {serial} ev {ev:#x} {path}: {why} (waited {ms} ms) [{}]", stream_summary());
+    }
+
+    /// Pending voices the game stopped before their data came in (heard by nobody).
+    fn sweep(&mut self, present: &HashSet<u32>, frame: u32) {
+        let gone: Vec<u32> = self.pending.keys().filter(|s| !present.contains(s)).copied().collect();
+        for s in gone {
+            self.log_miss(s, "stopped by the game before its data arrived", frame);
+        }
+        self.started.retain(|s| present.contains(s));
+        self.missed.retain(|s| present.contains(s));
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -102,6 +263,8 @@ pub(crate) fn pc_cat(group: Option<u32>, stream: bool, interleaved: bool) -> gam
 pub(crate) fn spu_sides(v: &scooby_recomp::engine::audio::mgr::Voice, data: SpuData) -> [SpuVoice; 2] {
     [0u8, 1].map(|side| match &data {
         SpuData::Adpcm(d) if scooby_recomp::engine::audio::spu::is_interleaved(d) => SpuVoice::new(SpuData::Interleaved(d.clone(), side), v.sample_rate, v.pitch, v.adsr, v.looped, v.delay),
+        // Shard A: a streamed .INT: L = channel 0, R = 1 of the loading file
+        SpuData::Streamed(view, Some(_)) => SpuVoice::new(SpuData::Streamed(view.clone(), Some(side)), v.sample_rate, v.pitch, v.adsr, v.looped, v.delay),
         _ => SpuVoice::new(data.clone(), v.sample_rate, v.pitch, v.adsr, v.looped, v.delay),
     })
 }
@@ -112,7 +275,8 @@ pub(crate) fn cat_bus(d: &SpuData) -> scooby_recomp::engine::audio::capture::Bus
     match d {
         SpuData::Adpcm(a) if scooby_recomp::engine::audio::spu::is_interleaved(a) => Bus::Music,
         SpuData::Interleaved(..) => Bus::Music,
-        SpuData::Adpcm(_) => Bus::Voice,
+        SpuData::Streamed(_, Some(_)) => Bus::Music,
+        SpuData::Adpcm(_) | SpuData::Streamed(_, None) => Bus::Voice,
         _ => Bus::Sfx,
     }
 }
@@ -139,7 +303,9 @@ pub(crate) fn capture_with<R>(f: impl FnOnce(&mut scooby_recomp::engine::audio::
 
 pub(crate) fn capture_finish() {
     let Some(path) = std::env::var_os("GAME_AUDIO_WAV") else { return };
-    let Some((bytes, rep)) = capture_with(|c| (c.wav_bytes(), c.report())) else { return };
+    let Some((bytes, mut rep)) = capture_with(|c| (c.wav_bytes(), c.report())) else { return };
+    eprintln!("stream: summary {}", stream_summary());
+    rep.push_str(&format!("stream: summary {}\n", stream_summary()));
     let path = std::path::PathBuf::from(path);
     let _ = std::fs::write(&path, bytes);
     let _ = std::fs::write(path.with_extension("txt"), &rep);
@@ -218,29 +384,34 @@ pub(crate) fn play_audio(world: &mut World) {
         let steps = world.resource::<Game>().steps;
         capture_with(|c| c.advance(steps.saturating_sub(CAP_STEPS.swap(steps, std::sync::atomic::Ordering::Relaxed)) as f64 * STEP as f64));
     }
-    if !(world.resource::<Game>().audio || capture_on()) || !world.resource::<Game>().loaded {
+    if !(world.resource::<Game>().audio || capture_on()) {
+        return;
+    }
+    if !world.resource::<Game>().loaded {
+        world.resource_mut::<Game>().streams.level_gap = true;
         return;
     }
     world.resource_scope(|world, mut game: Mut<Game>| {
         let g = &mut *game;
         let sl = &mut g.streams;
-        while let Ok((p, r)) = sl.done.lock().unwrap().try_recv() {
-            if r.is_none() {
-                eprintln!("snd: stream load failed {p}");
-            }
-            sl.cache.insert(p, r);
+        let mut p = g.rt.particles.lock().unwrap();
+        // Shard A: a new level (new mgr: serials restart): per-level loader state, then the prefetch
+        if sl.level_gap || p.sub.audio.next_serial < sl.last_serial {
+            sl.reset_level();
         }
-        let p = g.rt.particles.lock().unwrap();
+        sl.last_serial = p.sub.audio.next_serial;
+        sl.prefetch_level(&p.sub.audio);
+        let mut hold = HashSet::new();
         let a = &p.sub.audio;
         // P32 R1 debug: GAME_SNDSTAT=N dumps the sound manager every N frames (silence hunts)
         if let Some(n) = std::env::var("GAME_SNDSTAT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
             if g.steps % n == 0 {
                 let c = |f: &dyn Fn(&scooby_recomp::engine::audio::mgr::Voice) -> bool| a.voices.iter().filter(|v| f(v)).count();
                 eprintln!(
-                    "snd: stat f{} vol g{} fx{} st{} voices {} paused {} virt {} looped {} spu {}/48 host {} handles {} streams-failed {}",
+                    "snd: stat f{} vol g{} fx{} st{} voices {} paused {} virt {} looped {} spu {}/48 host {} handles {} streams-waiting {}",
                     g.steps, a.global_volume, a.fx_volume, a.stream_volume, a.voices.len(), c(&|v| v.paused), c(&|v| v.virt), c(&|v| v.looped),
                     a.spu.iter().filter(|x| **x).count(), g.voices.len(), a.handles.iter().filter(|h| h.used).count(),
-                    sl.cache.values().filter(|x| x.is_none()).count()
+                    sl.pending_count()
                 );
                 for v in a.voices.iter().filter(|v| v.paused || v.looped || v.virt || v.stream.is_some()) {
                     eprintln!("snd:   h{} obj {:#x} ev {:#x} paused {} virt {} looped {} pitch {} l {:.3} r {:.3} stream {:?}", v.handle, v.owner, v.event_id, v.paused, v.virt, v.looped, v.pitch, v.left, v.right, v.stream);
@@ -276,9 +447,10 @@ pub(crate) fn play_audio(world: &mut World) {
             }
             live.insert(key);
             // P26 R23: speed snapped like at spawn (stream voices play at the loaded file's rate)
-            let rate = v.stream.as_ref().and_then(|p| sl.cache.get(p)).and_then(|x| x.as_ref()).map_or(v.sample_rate, |x| x.0);
+            let info = v.stream.as_ref().and_then(|p| sl.info(p, v.sample_rate));
+            let rate = info.as_ref().map_or(v.sample_rate, |i| i.rate);
             // P34: PC volume of the voice's category (interleaved stream = music, other stream = voice, bank = SFX)
-            let interleaved = v.stream.as_ref().and_then(|p| sl.cache.get(p)).and_then(|x| x.as_ref()).map(|(_, d)| scooby_recomp::engine::audio::spu::is_interleaved(d));
+            let interleaved = info.as_ref().map(|i| i.interleaved);
             let k = game_settings::gain(pc_cat(a.voice_group(v), v.stream.is_some(), interleaved.unwrap_or(false)));
             gains.insert(v.serial, (v.left * k, v.right * k, scooby_recomp::engine::audio::spu::rodio_safe_speed(rate, v.pitch)));
             cats.insert(v.serial, k);
@@ -289,17 +461,22 @@ pub(crate) fn play_audio(world: &mut World) {
                 continue;
             }
             if let Some(path) = &v.stream {
-                match sl.cache.get(path) {
-                    Some(Some((rate, adpcm))) => {
+                if sl.missed.contains(&key) {
+                    continue;
+                }
+                match sl.ready(v, path, g.steps) {
+                    StreamReady::Go(info) => {
+                        let music = scooby_recomp::engine::audio::device::pc_category(a.voice_group(v), true, info.interleaved) == 0;
+                        sl.log_start(v, &info, music, g.steps);
                         let mut v = v.clone();
-                        v.sample_rate = *rate;
-                        new.push((key, v, SpuData::Adpcm(adpcm.clone())));
+                        v.sample_rate = info.rate;
+                        let ch = info.interleaved.then_some(0u8);
+                        new.push((key, v, SpuData::Streamed(info.view, ch)));
                     }
-                    Some(None) => {}
-                    None => {
-                        sl.cache.insert(path.clone(), None);
-                        let _ = sl.req.send(v.clone());
+                    StreamReady::Wait => {
+                        hold.insert(key);
                     }
+                    StreamReady::Miss(why) => sl.log_miss(key, why, g.steps),
                 }
             } else if let Some(Some(pcm)) = a.banks.get(v.bank as usize).and_then(|b| b.as_ref()).and_then(|b| b.pcm.get(v.sample as usize)) {
                 if cap {
@@ -311,6 +488,9 @@ pub(crate) fn play_audio(world: &mut World) {
                 new.push((key, v.clone(), SpuData::Pcm(pcm.samples.clone().into(), pcm.loop_start)));
             }
         }
+        let present: HashSet<u32> = a.voices.iter().map(|v| v.serial).collect();
+        sl.sweep(&present, g.steps);
+        p.sub.audio.stream_hold = hold;
         drop(p);
         if cap {
             capture_with(|c| {
@@ -330,6 +510,11 @@ pub(crate) fn play_audio(world: &mut World) {
                             SpuData::Adpcm(d) => d.len() as f64 / 16.0 * 28.0 / v.sample_rate.max(1) as f64,
                             SpuData::Pcm(p, _) => p.len() as f64 / v.sample_rate.max(1) as f64,
                             SpuData::Interleaved(..) => 0.0,
+                            SpuData::Streamed(view, Some(_)) => {
+                                use scooby_recomp::engine::audio::spu::{INT_HEADER, INT_INTERLEAVE};
+                                ((view.len.saturating_sub(INT_HEADER) / (2 * INT_INTERLEAVE)) * INT_INTERLEAVE) as f64 / 16.0 * 28.0 / v.sample_rate.max(1) as f64
+                            }
+                            SpuData::Streamed(view, None) => view.len as f64 / 16.0 * 28.0 / v.sample_rate.max(1) as f64,
                         };
                         eprintln!("capture: key-on f{} serial {key} ev {:#x} {bus:?} stream {:?} looped {} len {secs:.3}s owner {:#x} name {} group {:#x?}", g.steps, v.event_id, v.stream, v.looped, v.owner, names.get(key).map_or("-", |s| s.as_str()), grp.get(key).copied().flatten());
                     }
