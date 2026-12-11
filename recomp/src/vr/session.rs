@@ -114,15 +114,22 @@ pub fn prepare_runtime_env() -> Result<Option<PathBuf>, String> {
     Ok(chosen)
 }
 
+/// Pipelined rendering is on by default (the main thread and the render thread overlap: on the full game scene the
+/// frame budget is max(update, render) instead of their sum; measured in the Meta XR Simulator, see the PR).
+/// `SCOOBY_VR_NO_PIPELINE=1` turns it off for strict OpenXR call-order runs (questvr 0.2.12 mock gate: 0 violations).
+pub fn no_pipeline() -> bool {
+    std::env::var("SCOOBY_VR_NO_PIPELINE").is_ok_and(|v| v == "1")
+}
+
 /// Wraps the app's plugin group with the OpenXR plugins (Vulkan backend, our own eye cameras).
 ///
-/// Pipelined rendering is turned off (when the group has it): with it, `xrWaitFrame` / `xrLocateViews` run a frame
+/// With `SCOOBY_VR_NO_PIPELINE=1` pipelined rendering is turned off (when the group has it). With it on, `xrWaitFrame` / `xrLocateViews` run a frame
 /// ahead of the render thread, which breaks the OpenXR call order (a second `xrWaitFrame` before `xrBeginFrame`) and
 /// locates the views at predicted time + one period instead of the frame's predicted display time. Same advice as
 /// the `bevy_mod_openxr` examples; it also cuts input-to-photon latency.
 pub fn xr_plugins<G: PluginGroup>(group: G) -> PluginGroupBuilder {
     let mut group = group.build();
-    if group.contains::<PipelinedRenderingPlugin>() {
+    if no_pipeline() && group.contains::<PipelinedRenderingPlugin>() {
         group = group.disable::<PipelinedRenderingPlugin>();
     }
     add_xr_plugins(group)
