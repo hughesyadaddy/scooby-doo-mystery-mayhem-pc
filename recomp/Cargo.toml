@@ -46,6 +46,9 @@ bevy_audio = ["dep:bevy_audio", "dep:bevy_asset"]
 rt = ["game"]
 # P22: opt-in Solari raytraced GI (GAME_RTGI=1), see engine::gfx::rtgi; never default
 solari = ["viewer", "dep:bevy_solari"]
+# Wave 0: opt-in VR (Meta Quest 3 over SteamVR OpenXR): bevy_mod_openxr 0.6 (Bevy 0.19 / wgpu 29) + the local
+# questvr-sys bridge stub (recomp/questvr-sys). Never default; stub modules live in src/vr/ (shards VR-A/B/C).
+vr = ["game", "dep:bevy_mod_openxr", "dep:questvr-sys"]
 # WP-C2: Bevy render adapter (gfx::bevy_adapter): RW meshes/textures -> Bevy Mesh/Image/StandardMaterial
 bevy_render = ["dep:bevy_camera", "dep:bevy_asset", "dep:bevy_mesh", "dep:bevy_image", "dep:bevy_pbr", "dep:bevy_transform", "dep:bevy_color", "dep:bevy_math", "dep:bevy_material", "dep:wgpu-types"]
 
@@ -100,6 +103,14 @@ version = "0.19.1"
 optional = true
 default-features = false
 features = ["default_app", "bevy_gilrs", "3d_bevy_render", "bevy_winit", "bevy_window", "std", "multi_threaded", "png", "tonemapping_luts", "zstd_rust"]
+
+[dependencies.bevy_mod_openxr]
+version = "=0.6.0"
+optional = true
+
+[dependencies.questvr-sys]
+path = "questvr-sys"
+optional = true
 
 [dependencies.bevy_solari]
 version = "0.19.1"

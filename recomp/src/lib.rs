@@ -9,3 +9,6 @@ pub mod libs;
 pub mod logic;
 pub mod modules;
 pub mod plugin;
+/// Wave 0: opt-in VR (feature `vr`, OpenXR via bevy_mod_openxr + the questvr-sys bridge). Never in the default build.
+#[cfg(feature = "vr")]
+pub mod vr;

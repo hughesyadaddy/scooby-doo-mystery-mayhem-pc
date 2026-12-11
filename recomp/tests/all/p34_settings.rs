@@ -277,18 +277,22 @@ fn p34_r6_disc_formats() {
     let fs = scooby_recomp::engine::iso::IsoFs::open(&cue).unwrap();
     assert_eq!(fs.read("GLOBAL/F.BIN").unwrap(), b"x");
     assert!(validate_iso(&put("c.cue", b"FILE \"nothere.bin\" BINARY\r\n")).unwrap_err().contains("does not exist"));
-    // other releases: refused with "isn't supported yet" (P39 R3), playable with an "untested" warning only
-    // with SCOOBY_UNTESTED_DISC=1; other games / damaged images: errors
+    // Wave 0: the NTSC-U disc (SLUS-20701) is whitelisted next to the SCEE disc. Other known releases (PAL
+    // retail): refused with "isn't supported yet" (P39 R3), playable with an "untested" warning only with
+    // SCOOBY_UNTESTED_DISC=1; other games / damaged images: errors
     use scooby_recomp::engine::settings::{check_disc_supported, validate_iso_with};
     let us_iso = put("us.iso", &tiny_iso("SLUS_207.01", &all, false));
-    let e = validate_iso(&us_iso).unwrap_err();
-    assert!(e.contains("This disc version (NTSC-U disc SLUS-20701) isn't supported yet") && e.contains("supported: SCEE disc PBPX-95506"), "{e}");
-    assert_eq!(check_disc_supported(&us_iso).unwrap_err(), e);
-    let us = validate_iso_with(&us_iso, true).unwrap();
-    assert!(us.starts_with('!') && us.contains("SLUS-20701") && us.contains("untested"), "{us}");
-    let pal = validate_iso_with(&put("pal.img", &tiny_iso("SLES_518.83", &all, false)), true).unwrap();
-    assert!(pal.starts_with('!') && pal.contains("SLES-51883"), "{pal}");
-    assert!(validate_iso(&d.join("pal.img")).unwrap_err().contains("(PAL disc SLES-51883) isn't supported yet"));
+    let us = validate_iso_with(&us_iso, false).unwrap();
+    assert!(!us.starts_with('!') && us.contains("NTSC-U disc SLUS-20701") && !us.contains("untested"), "{us}");
+    assert_eq!(check_disc_supported(&us_iso), Ok(()));
+    let pal_iso = put("pal.img", &tiny_iso("SLES_518.83", &all, false));
+    let pal = validate_iso_with(&pal_iso, true).unwrap();
+    assert!(pal.starts_with('!') && pal.contains("SLES-51883") && pal.contains("untested"), "{pal}");
+    let e = validate_iso_with(&pal_iso, false).unwrap_err();
+    assert!(e.contains("This disc version (PAL disc SLES-51883) isn't supported yet") && e.contains("supported: SCEE disc PBPX-95506, NTSC-U disc SLUS-20701"), "{e}");
+    if !scooby_recomp::engine::settings::allow_untested_disc() {
+        assert_eq!(check_disc_supported(&pal_iso).unwrap_err(), e);
+    }
     assert_eq!(check_disc_supported(&d.join("a.iso")), Ok(()));
     let e = validate_iso(&put("other.iso", &tiny_iso("SLUS_200.62", &all, false))).unwrap_err();
     assert!(e.contains("not Scooby-Doo") && e.contains("SLUS_200.62") && e.contains("PBPX-95506"), "{e}");

@@ -475,17 +475,20 @@ pub fn log_dir() -> PathBuf {
     crate::crashlog::log_dir()
 }
 
-/// The disc this port runs: the PAL SCEE disc of Scooby-Doo! Mystery Mayhem (boots PBPX_955.06).
+/// The disc this port was built against: the PAL SCEE disc of Scooby-Doo! Mystery Mayhem (boots PBPX_955.06).
+/// Wave 0: the NTSC-U retail disc (SLUS_207.01) is whitelisted too, see [`RELEASES`].
 pub const DISC_ELF: &str = "PBPX_955.06";
 
 /// P34 R6: the releases of the game, by the ELF their SYSTEM.CNF boots: (ELF, release, tested).
 /// The port runs the game's data files only (the executable is recompiled; ENGINE.INI is built
 /// in). The tested disc is the SCEE disc (PBPX-95506) whose English game is the NTSC-U build
-/// (its ENGINE.INI says ProductCode BASLUS-20701, DisplayMode NTSC), so the US disc should be
-/// the same data; the PAL retail disc (E/F/G) may be a later build and is unknown.
+/// (its ENGINE.INI says ProductCode BASLUS-20701, DisplayMode NTSC), so the US disc is the
+/// same data. Wave 0: the NTSC-U disc (SLUS_207.01) is whitelisted (boots without
+/// SCOOBY_UNTESTED_DISC, verified with a full LOADER boot + the 66-pack level sweep); the PAL
+/// retail disc (E/F/G) may be a later build and stays untested (SCOOBY_UNTESTED_DISC=1 to try it).
 pub const RELEASES: [(&str, &str, bool); 3] = [
     (DISC_ELF, "SCEE disc PBPX-95506", true),
-    ("SLUS_207.01", "NTSC-U disc SLUS-20701", false),
+    ("SLUS_207.01", "NTSC-U disc SLUS-20701", true),
     ("SLES_518.83", "PAL disc SLES-51883", false),
 ];
 
@@ -577,7 +580,7 @@ pub fn validate_iso_with(path: &Path, allow_untested: bool) -> Result<String, St
     let cnf = fs.read("SYSTEM.CNF").map_err(|_| "a disc image, but not a PlayStation 2 game (no SYSTEM.CNF)".to_string())?;
     let elf = boot_elf(&cnf);
     let Some(&(_, release, tested)) = RELEASES.iter().find(|r| r.0 == elf) else {
-        return Err(format!("a PS2 disc, but not Scooby-Doo! Mystery Mayhem ({elf}); this port needs the SCEE disc PBPX-95506 (or try SLUS-20701 / SLES-51883)"));
+        return Err(format!("a PS2 disc, but not Scooby-Doo! Mystery Mayhem ({elf}); this port needs the SCEE disc PBPX-95506 or the NTSC-U disc SLUS-20701 (or try SLES-51883)"));
     };
     if !tested && !allow_untested {
         return Err(unsupported_disc(&elf));
@@ -763,8 +766,9 @@ mod tests {
         assert_eq!(boot_elf(b"BOOT2 ="), "");
         assert_eq!(boot_elf(&[0xff; 64]), "");
         assert_eq!(serial("SLUS_207.01"), "SLUS-20701");
-        let m = unsupported_disc("SLUS_207.01");
-        assert_eq!(m, "This disc version (NTSC-U disc SLUS-20701) isn't supported yet; supported: SCEE disc PBPX-95506.");
+        // Wave 0: the NTSC-U disc is whitelisted; the PAL retail disc is the remaining known untested release
+        let m = unsupported_disc("SLES_518.83");
+        assert_eq!(m, "This disc version (PAL disc SLES-51883) isn't supported yet; supported: SCEE disc PBPX-95506, NTSC-U disc SLUS-20701.");
         assert!(unsupported_disc("SLUS_999.99").starts_with("This disc version (SLUS-99999) "));
         let d = tmp("unsupported");
         let dirs: [(&str, &[u8]); 4] = [("LEVEL/LOADER/A", b"a"), ("GLOBAL/B", b"b"), ("STREAM/C", b"c"), ("MOVIES/D", b"d")];
@@ -778,24 +782,27 @@ mod tests {
         let pal = iso("pal.iso", b"BOOT2 = cdrom0:\\SLES_518.83;1\r\n");
         let ok = iso("ok.iso", b"BOOT2 = cdrom0:\\PBPX_955.06;1\r\n");
         let other = iso("other.iso", b"BOOT2 = cdrom0:\\SLUS_999.99;1\r\n");
-        assert_eq!(validate_iso_with(&us, false).unwrap_err(), m);
-        assert!(validate_iso_with(&us, true).unwrap().starts_with('!'));
-        assert!(validate_iso_with(&pal, false).unwrap_err().contains("(PAL disc SLES-51883) isn't supported yet"));
+        assert_eq!(validate_iso_with(&pal, false).unwrap_err(), m);
+        assert!(validate_iso_with(&pal, true).unwrap().starts_with('!'));
+        assert!(!validate_iso_with(&us, false).unwrap().starts_with('!'));
+        assert!(validate_iso_with(&us, false).unwrap().contains("NTSC-U disc SLUS-20701"));
         assert!(!validate_iso_with(&ok, false).unwrap().starts_with('!'));
-        assert_eq!(disc_release(&us), Some(("SLUS_207.01".into(), false)));
+        assert_eq!(disc_release(&us), Some(("SLUS_207.01".into(), true)));
+        assert_eq!(disc_release(&pal), Some(("SLES_518.83".into(), false)));
         assert_eq!(disc_release(&ok), Some(("PBPX_955.06".into(), true)));
         assert_eq!(disc_release(&other), None);
         assert_eq!(disc_release(&d.join("nothere.iso")), None);
         // game.exe start-up: only a known untested release is refused (the normal open path reports the rest)
         if !allow_untested_disc() {
-            assert_eq!(check_disc_supported(&us), Err(m.clone()));
+            assert_eq!(check_disc_supported(&pal), Err(m.clone()));
         }
-        for p in [&ok, &other, &d.join("nothere.iso")] {
+        for p in [&us, &ok, &other, &d.join("nothere.iso")] {
             assert_eq!(check_disc_supported(p), Ok(()));
         }
         // gamedata's single error path: the message names the reason
         use crate::engine::gamedata::missing_hint;
-        assert_eq!(missing_hint(Some(&us)), m);
+        assert_eq!(missing_hint(Some(&pal)), m);
+        assert!(missing_hint(Some(&us)).contains("damaged or modified"));
         assert!(missing_hint(Some(&ok)).contains("damaged or modified"));
         assert!(missing_hint(Some(&other)).contains("--iso"));
         assert!(missing_hint(None).contains("no disc image opened"));

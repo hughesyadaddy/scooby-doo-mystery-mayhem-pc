@@ -4,6 +4,8 @@
 //! it is drawn in the panel's own font / colours over the panel background (the original rows are
 //! hidden while it is open), navigated like the panel (up/down, left/right changes, L1/R1 = tab,
 //! TRIANGLE / START = back, saved on close) and plays the panel's own menu sounds.
+// Wave 0: command-line arguments split out of game.rs
+pub(crate) mod args;
 use bevy::prelude::*;
 use scooby_recomp::engine::hud::{EFFont, HudDrawCmd, HudTex};
 use scooby_recomp::engine::input::{PadState, pad};

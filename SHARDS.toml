@@ -1,0 +1,224 @@
+# Wave 0 (Foundation): the 11 work shards of the Rust/Bevy PC + VR port.
+#
+# Every shard works in its own git worktree on its own branch, cut from the landed Wave 0 `main`, and lands
+# through its own PR into `main` (hughesyadaddy/scooby-doo-mystery-mayhem-pc). `owns` lists the paths a shard
+# may change on its own (globs relative to the repo root). A path that is not in any `owns` list belongs to
+# [shared]: change it only in a small dedicated PR that says which shards it touches.
+#
+# Before any push / PR: run `tools/gate.ps1` (CARGO_TARGET_DIR=H:\vr-builds\mayhem-rust\target, no sccache,
+# H: free-space + footprint checks, cargo check default + `--features vr`, headless LOADER smoke under the GPU lock).
+
+[meta]
+version = 1
+wave = 0
+base = "main"
+origin = "https://github.com/hughesyadaddy/scooby-doo-mystery-mayhem-pc"
+upstream = "https://github.com/Campfirecrucifix/scooby-doo-mystery-mayhem-pc"
+worktree_root = 'H:\vr-builds\mayhem-rust'
+cargo_target_dir = 'H:\vr-builds\mayhem-rust\target'
+toolchain = "1.95.0"                 # bevy 0.19.1 needs rustc >= 1.95 (rust-toolchain.toml)
+max_footprint_gb = 15
+min_free_gb_on_h = 15
+gate = "tools/gate.ps1"
+test_iso = '\\lokey-nas.lan\Game_Rips\PS2\Scooby-Doo! Mystery Mayhem (USA) (En,Fr).iso'   # read in place, never copied
+test_logs = '\\lokey-nas\Games\Scooby_Doo_Mystery_Mayhem\VR_Tests\rust'                  # UNC only, one folder per wave/shard
+gpu_lock = 'H:\questvr-work\dist\questvr-0.2.9\tools\gpu-lock.ps1'                       # FIFO, each hold < 5 min
+
+[shared]
+# coordinated paths (no shard owns them): edit in a small PR of their own
+paths = [
+  "SHARDS.toml",
+  "rust-toolchain.toml",
+  "tools/gate.ps1",
+  ".gitignore",
+  "README.md",
+  "recomp/Cargo.toml",
+  "recomp/Cargo.lock",
+  "recomp/.cargo/**",
+  "recomp/build.rs",
+  "recomp/src/lib.rs",
+  "recomp/src/plugin.rs",
+  "recomp/src/crashlog.rs",
+  "recomp/src/engine/mod.rs",
+  "recomp/src/engine/settings.rs",
+  "recomp/tests/all/main.rs",
+  "recomp/tests/all/common.rs",
+  "recomp/*.md",
+]
+note = "game.rs keeps the App wiring; a shard that needs a new system there adds one `add_systems` line in its PR and keeps the code in its own module."
+
+[[shard]]
+id = "E"
+name = "engine-physics"
+branch = "shard/e-engine-physics"
+worktree = 'H:\vr-builds\mayhem-rust\wt-e'
+owns = [
+  "recomp/src/bin/game.rs",
+  "recomp/src/bin/game_input/**",
+  "recomp/src/engine/core/**",
+  "recomp/src/engine/physic/**",
+  "recomp/src/engine/anim/**",
+  "recomp/src/engine/dt/**",
+  "recomp/src/engine/host/**",
+  "recomp/src/engine/input/**",
+  "recomp/src/engine/script/**",
+  "recomp/src/engine/api_gen.rs",
+  "recomp/src/engine/camera.rs",
+  "recomp/src/engine/error.rs",
+  "recomp/src/engine/gamedata.rs",
+  "recomp/src/engine/iso.rs",
+  "recomp/src/engine/level.rs",
+  "recomp/src/engine/logic_link.rs",
+  "recomp/src/engine/mem.rs",
+  "recomp/src/engine/nav.rs",
+  "recomp/src/engine/pack.rs",
+  "recomp/src/engine/runtime.rs",
+  "recomp/src/engine/runtime_j2.rs",
+  "recomp/src/engine/spline.rs",
+  "recomp/src/engine/waypoint.rs",
+  "recomp/src/logic/**",
+  "recomp/src/libs/**",            # except libs/snd_mngr.rs (A), libs/misc_hud.rs + libs/api_text.rs (V)
+  "recomp/src/modules/**",         # shared game modules; level-specific modules are claimed by the G shards below
+  "recomp/tests/all/engine_*.rs",
+  "recomp/tests/all/e10/**",
+]
+
+[[shard]]
+id = "A"
+name = "audio"
+branch = "shard/a-audio"
+worktree = 'H:\vr-builds\mayhem-rust\wt-a'
+owns = [
+  "recomp/src/bin/game_audio/**",
+  "recomp/src/bin/routes_animsnd.rs",
+  "recomp/src/engine/audio/**",
+  "recomp/src/libs/snd_mngr.rs",
+  "recomp/vendor/bevy_audio/**",
+  "recomp/tools/p36_wav.py",
+]
+
+[[shard]]
+id = "V"
+name = "visuals-ui"
+branch = "shard/v-visuals-ui"
+worktree = 'H:\vr-builds\mayhem-rust\wt-v'
+owns = [
+  "recomp/src/bin/game_cams/**",
+  "recomp/src/bin/game_fx/**",
+  "recomp/src/bin/game_settings/**",
+  "recomp/src/bin/launcher.rs",
+  "recomp/src/bin/viewer.rs",
+  "recomp/src/engine/gfx/**",
+  "recomp/src/engine/hud/**",
+  "recomp/src/engine/particle/**",
+  "recomp/src/engine/rw/**",
+  "recomp/src/engine/light.rs",
+  "recomp/src/engine/video.rs",
+  "recomp/src/libs/misc_hud.rs",
+  "recomp/src/libs/api_text.rs",
+  "recomp/vendor/na_mpeg2_decoder/**",
+  "recomp/res/**",
+]
+
+[[shard]]
+id = "G1"
+name = "episode1"
+branch = "shard/g1-episode1"
+worktree = 'H:\vr-builds\mayhem-rust\wt-g1'
+episode = 1
+owns = [
+  "recomp/src/bin/game_route/mod.rs",     # EP1 J9 stand-ins, the route bot core, nav / dump helpers
+  "recomp/src/bin/routes_ep1b.rs",
+  "recomp/tests/all/ep1_*.rs",
+  "recomp/tests/all/book_regress.rs",
+]
+claims = "EP1 level-specific modules (l01_camera, coll_level1*, chest_level1*, button_level1*, hs_cam_l0*, ...): list them here in the first shard PR"
+
+[[shard]]
+id = "G2"
+name = "episode2"
+branch = "shard/g2-episode2"
+worktree = 'H:\vr-builds\mayhem-rust\wt-g2'
+episode = 2
+owns = [
+  "recomp/src/bin/game_route/ep2.rs",     # new file; G1 adds the one `mod ep2;` line in game_route/mod.rs on request
+  "recomp/src/bin/routes_ep2.rs",
+  "recomp/tests/all/ep2_*.rs",
+]
+claims = "EP2 level-specific modules: list them here in the first shard PR"
+
+[[shard]]
+id = "G3"
+name = "episode3"
+branch = "shard/g3-episode3"
+worktree = 'H:\vr-builds\mayhem-rust\wt-g3'
+episode = 3
+owns = [
+  "recomp/src/bin/game_route/ep3.rs",
+  "recomp/src/bin/routes_ep3.rs",
+  "recomp/src/bin/routes_ep3b.rs",
+  "recomp/tests/all/ep3_*.rs",
+]
+claims = "EP3 level-specific modules: list them here in the first shard PR"
+
+[[shard]]
+id = "G4"
+name = "episode4"
+branch = "shard/g4-episode4"
+worktree = 'H:\vr-builds\mayhem-rust\wt-g4'
+episode = 4
+owns = [
+  "recomp/src/bin/game_route/ep4.rs",
+  "recomp/src/bin/game_route/ep5.rs",     # EP5 rides with G4 (one 10-line route file today)
+  "recomp/src/bin/routes_ep4.rs",
+  "recomp/src/bin/routes_ep5.rs",
+  "recomp/tests/all/ep4_*.rs",
+  "recomp/tests/all/ep5_*.rs",
+]
+claims = "EP4 / EP5 level-specific modules: list them here in the first shard PR"
+
+[[shard]]
+id = "G5"
+name = "episode6"
+branch = "shard/g5-episode6"
+worktree = 'H:\vr-builds\mayhem-rust\wt-g5'
+episode = 6
+owns = [
+  "recomp/src/bin/game_route/ep6.rs",
+  "recomp/src/bin/routes_ep6.rs",
+  "recomp/tests/all/ep6_*.rs",
+]
+claims = "EP6 level-specific modules (zombieboss, velmaboss, ...): list them here in the first shard PR"
+
+[[shard]]
+id = "VR-A"
+name = "vr-stereo"
+branch = "shard/vr-a-stereo"
+worktree = 'H:\vr-builds\mayhem-rust\wt-vra'
+owns = [
+  "recomp/src/vr/mod.rs",
+  "recomp/src/vr/session.rs",
+  "recomp/src/vr/stereo.rs",
+  "recomp/questvr-sys/**",
+]
+note = "theater screen first, then mono head-look; true stereo is a feasibility report only. VR stays opt-in (feature `vr` + a run-time switch)."
+
+[[shard]]
+id = "VR-B"
+name = "vr-hud-menu"
+branch = "shard/vr-b-hud-menu"
+worktree = 'H:\vr-builds\mayhem-rust\wt-vrb'
+owns = [
+  "recomp/src/vr/hud_layer.rs",
+  "recomp/src/vr/menu.rs",
+]
+
+[[shard]]
+id = "VR-C"
+name = "vr-input-rig"
+branch = "shard/vr-c-input-rig"
+worktree = 'H:\vr-builds\mayhem-rust\wt-vrc'
+owns = [
+  "recomp/src/vr/input.rs",
+  "recomp/src/vr/comfort.rs",
+]
