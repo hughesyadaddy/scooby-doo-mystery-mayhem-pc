@@ -45,7 +45,9 @@ fn leader_paused(e: &Engine) -> bool {
 fn v1_level() {
     let Ok(level) = std::env::var("V1_LEVEL") else { return };
     let frames: u32 = std::env::var("V1_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
-    let Ok(fs) = IsoFs::open(ISO) else { return };
+    // Wave 0: SCOOBY_ISO overrides the worktree-root image (the US disc is read straight from the NAS share)
+    let iso = std::env::var("SCOOBY_ISO").unwrap_or_else(|_| ISO.to_string());
+    let Ok(fs) = IsoFs::open(&iso) else { return };
     let info: Arc<Mutex<(String, String)>> = Arc::default();
     let i2 = info.clone();
     std::panic::set_hook(Box::new(move |p| {
