@@ -35,6 +35,23 @@ use std::io::Write;
 pub const EYE_SIZE: (u32, u32) = (2900, 3104);
 /// MSAA sample count of the eye game cameras.
 pub const EYE_MSAA: u32 = 4;
+
+/// Per-eye swapchain size asked of the runtime: [`EYE_SIZE`] x `SCOOBY_VR_EYE_SCALE` (0.5..1.5, default 1.0; test /
+/// tuning knob, the runtime may still pick its own size).
+pub fn eye_size() -> (u32, u32) {
+    let s = std::env::var("SCOOBY_VR_EYE_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.5, 1.5);
+    (((EYE_SIZE.0 as f32 * s).round() as u32) & !1, ((EYE_SIZE.1 as f32 * s).round() as u32) & !1)
+}
+
+/// Eye camera MSAA: [`EYE_MSAA`] unless `SCOOBY_VR_MSAA` = 1 / 2 / 4 / 8 (test / tuning knob).
+pub fn eye_msaa() -> Msaa {
+    match std::env::var("SCOOBY_VR_MSAA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(EYE_MSAA) {
+        1 | 0 => Msaa::Off,
+        2 => Msaa::Sample2,
+        8 => Msaa::Sample8,
+        _ => Msaa::Sample4,
+    }
+}
 /// Render layer of the flat path's stencil-mask camera (game_cams::STENCIL_LAYER).
 pub const STENCIL_LAYER: usize = 29;
 /// Camera orders. The flat path uses -1 (stencil), 0 (game), 1..3 (overlay, HUD, decode), 10 (movie) and VR-B uses
@@ -42,6 +59,18 @@ pub const STENCIL_LAYER: usize = 29;
 pub const ORDER_EYE_STENCIL: isize = -3;
 pub const ORDER_EYE_GAME: isize = 20;
 pub const ORDER_EYE_OVERLAY: isize = 30;
+
+/// VR smoothness: false = no stencil-writing object is drawn, so the per-eye stencil-mask cameras (a third full
+/// scene pass per eye in the render world) sleep. The game binary keeps them on for a few frames after the last
+/// stencil object so the masks are cleared before they sleep.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct EyeStencilWanted(pub bool);
+
+impl Default for EyeStencilWanted {
+    fn default() -> Self {
+        Self(true)
+    }
+}
 
 /// Put this on the flat game camera (the `spawn_view` seam): the eyes follow its transform.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -213,6 +242,7 @@ impl Plugin for StereoPlugin {
         app.init_resource::<StereoConfig>()
             .init_resource::<StereoStats>()
             .init_resource::<VrRigPose>()
+            .init_resource::<EyeStencilWanted>()
             .add_systems(Startup, spawn_stage_root)
             .add_systems(PreUpdate, (spawn_eye_cameras, despawn_eye_cameras))
             .add_systems(PostUpdate, update_eye_cameras.after(locate_views).before(TransformSystems::Propagate))
@@ -236,7 +266,8 @@ fn spawn_eye_cameras(
         return;
     }
     let res = session.resolution;
-    info!("vr: eye swapchain {}x{} {:?}, MSAA x{}, world scale {}", res.x, res.y, session.format, EYE_MSAA, cfg.world_scale);
+    let msaa = eye_msaa();
+    info!("vr: eye swapchain {}x{} {:?}, MSAA x{}, world scale {}", res.x, res.y, session.format, msaa.samples(), cfg.world_scale);
     let mut masks = Vec::new();
     for eye in 0..2u32 {
         commands.spawn((
@@ -244,7 +275,7 @@ fn spawn_eye_cameras(
             Camera { order: ORDER_EYE_GAME + eye as isize, ..default() },
             RenderTarget::TextureView(ManualTextureViewHandle(XR_TEXTURE_INDEX + eye)),
             Projection::custom(EyeProjection { near: cfg.near, far: cfg.far, ..default() }),
-            Msaa::Sample4,
+            msaa,
             Tonemapping::None,
             cfg.game_layers.clone(),
             Transform::default(),
@@ -258,7 +289,7 @@ fn spawn_eye_cameras(
                 Camera { order: ORDER_EYE_OVERLAY + eye as isize, clear_color: ClearColorConfig::None, ..default() },
                 RenderTarget::TextureView(ManualTextureViewHandle(XR_TEXTURE_INDEX + eye)),
                 Projection::custom(EyeProjection { near: cfg.near, far: cfg.far, ..default() }),
-                Msaa::Sample4,
+                msaa,
                 Tonemapping::None,
                 layers.clone(),
                 Transform::default(),
@@ -322,6 +353,7 @@ fn update_eye_cameras(
     mut root: Query<&mut Transform, (With<VrStageRoot>, Without<EyeView>, Without<VrViewAnchor>)>,
     mut eyes: Query<(&EyeView, &mut Camera, &mut Transform, &mut Projection), (Without<VrViewAnchor>, Without<VrStageRoot>)>,
     mut stats: ResMut<StereoStats>,
+    stencil_wanted: Res<EyeStencilWanted>,
 ) {
     let Some(frame) = frame else { return };
     let render = frame.should_render;
@@ -372,8 +404,9 @@ fn update_eye_cameras(
     stats.max_htan = max_eye_htan(&stats.fov, 0.0);
     for (ev, mut cam, mut tf, mut proj) in &mut eyes {
         let i = ev.eye as usize;
-        if cam.is_active != render {
-            cam.is_active = render;
+        let on = render && (ev.role != EyeRole::Stencil || stencil_wanted.0);
+        if cam.is_active != on {
+            cam.is_active = on;
         }
         let o = &views[i].pose.orientation;
         let eye = Transform { translation: pos(i) * ws, rotation: (recenter.rotation * Quat::from_xyzw(o.x, o.y, o.z, o.w)).normalize(), scale: Vec3::ONE };

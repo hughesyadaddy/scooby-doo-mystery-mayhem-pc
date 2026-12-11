@@ -148,7 +148,7 @@ pub struct VrSessionPlugin;
 
 impl Plugin for VrSessionPlugin {
     fn build(&self, app: &mut App) {
-        let (w, h) = super::stereo::EYE_SIZE;
+        let (w, h) = super::stereo::eye_size();
         app.insert_resource(OxrSessionConfig {
             blend_mode_preference: vec![EnvironmentBlendMode::OPAQUE],
             formats: Some(vec![bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb]),

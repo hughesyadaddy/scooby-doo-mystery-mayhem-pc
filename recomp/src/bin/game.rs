@@ -204,6 +204,12 @@ struct Game {
     raw_dt: f32,
     /// F1: a runtime frame ran since the last render_frame (the original renders once per MainLoop pass)
     fresh: bool,
+    /// VR smoothness: how far (0..1) the real-time clock is between the last two logic passes (1 = scripted /
+    /// headless one-pass-per-update pacing: no interpolation). The VR view interpolates the game camera and the
+    /// draw-list transforms by it (game_vr::interp), so the 30 Hz logic never judders against 72/90/120 Hz.
+    interp_alpha: f32,
+    /// VR smoothness: render_frame rebuilt the draw list (bumped once per logic pass)
+    render_seq: u64,
     /// F1: GAME_PROF=1 per-second timing log (updates, logic frames, logic/render ms avg/max)
     prof: Prof,
     steps: u32,
@@ -333,6 +339,8 @@ impl Plugin for GamePlugin {
                 acc: 0.0,
                 raw_dt: STEP,
                 fresh: true,
+                interp_alpha: 1.0,
+                render_seq: 0,
                 prof: Prof::default(),
                 steps: 0,
                 hold: if a.headless { WARMUP } else { 0 },
@@ -1166,10 +1174,22 @@ impl Prof {
     }
 }
 
+/// Test hook (VR smoothness): `GAME_PACE=realtime` paces headless / `--autoplay` runs on the real-time 2-vsync grid
+/// like windowed play (the default there is one logic pass per update), so the VR interpolation and the real
+/// logic cadence can be measured in the Meta XR Simulator.
+/// VR smoothness: desktop mirror window size while VR runs (Night of 100 Frights uses the same 1440x1080).
+const VR_MIRROR_RES: (u32, u32) = (1440, 1080);
+
+fn realtime_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GAME_PACE").is_ok_and(|v| v.eq_ignore_ascii_case("realtime")))
+}
+
 fn step_runtime(time: Res<Time>, mut game: ResMut<Game>, mut exit: MessageWriter<AppExit>) {
     let g = &mut *game;
     let steps = g.steps;
     g.prof.tick(steps);
+    g.interp_alpha = 1.0;
     // Wave 2 (VR): headset off -> the comfort rig froze the game (after its START opened the pause menu)
     #[cfg(feature = "vr")]
     if game_vr::frozen() {
@@ -1202,7 +1222,7 @@ fn step_runtime(time: Res<Time>, mut game: ResMut<Game>, mut exit: MessageWriter
         g.fresh = true;
         return;
     }
-    if g.autoplay || !g.audio {
+    if (g.autoplay || !g.audio) && !realtime_pace() {
         // scripted / headless: exactly one PS2 frame per update (deterministic)
         // debug (P27 R5): GAME_HEADLESS30=1 feeds the real-time 2-vsync dt (30 Hz logic) instead
         g.raw_dt = if std::env::var_os("GAME_HEADLESS30").is_some() { 2.0 * VSYNC } else { STEP };
@@ -1230,6 +1250,8 @@ fn step_runtime(time: Res<Time>, mut game: ResMut<Game>, mut exit: MessageWriter
             one_frame(g);
             g.fresh = true;
         }
+        // VR smoothness: position of the clock inside the current pass (acc runs -slack..period)
+        g.interp_alpha = (g.acc / period).clamp(0.0, 1.0);
     }
     // WP-S3: EFEngineController::Run flags set by APIgame (QuitGame/APIqa CloseGame: flags & 4 ends the
     // game; LoadLevel: flags & 8). Level switching (teardown + reload) is not implemented here: logged.
@@ -2266,6 +2288,7 @@ fn render_frame(world: &mut World) {
     let t0 = std::time::Instant::now();
     render_frame_inner(world);
     let mut g = world.resource_mut::<Game>();
+    g.render_seq += 1;
     if g.prof.enabled() {
         Prof::add(&mut g.prof.render, t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -2678,7 +2701,16 @@ fn game_main() {
     } else {
         // VR: the desktop window is a mirror; xrWaitFrame paces the loop, so its present must not wait for vsync
         let present_mode = if vr { bevy::window::PresentMode::AutoNoVsync } else { game_settings::present_mode(pcs.graphics.vsync) };
-        let plugins = DefaultPlugins.set(WindowPlugin { primary_window: Some(Window { title: if a.level == "LOADER" { "Scooby-Doo! Mystery Mayhem".into() } else { format!("Scooby-Doo! Mystery Mayhem - {}", a.level) }, resolution: a.res.or(pcs.graphics.resolution).map(|(w, h)| bevy::window::WindowResolution::new(w, h)).unwrap_or_default(), mode: game_settings::window_mode(pcs.graphics.window_mode), present_mode, ..default() }), ..default() });
+        // VR smoothness (Night of 100 Frights M3: missed 50% -> 0.15%): in VR the desktop window is only a small
+        // windowed mirror (1440x1080, `--res` still wins), not a borderless 7680x2160 full redraw on the same GPU.
+        // If no OpenXR session ever starts, game_vr::restore_flat_window puts the configured window back.
+        game_settings::VR_MIRROR.store(vr, std::sync::atomic::Ordering::Relaxed);
+        let (res, mode) = if vr {
+            (Some(a.res.unwrap_or(VR_MIRROR_RES)), bevy::window::WindowMode::Windowed)
+        } else {
+            (a.res.or(pcs.graphics.resolution), game_settings::window_mode(pcs.graphics.window_mode))
+        };
+        let plugins = DefaultPlugins.set(WindowPlugin { primary_window: Some(Window { title: if a.level == "LOADER" { "Scooby-Doo! Mystery Mayhem".into() } else { format!("Scooby-Doo! Mystery Mayhem - {}", a.level) }, resolution: res.map(|(w, h)| bevy::window::WindowResolution::new(w, h)).unwrap_or_default(), mode, present_mode, ..default() }), ..default() });
         add_default_plugins(&mut app, plugins, vr);
         app.add_plugins(bevy_audio::AudioPlugin { global_volume: bevy_audio::GlobalVolume::new(if sound_on() { bevy_audio::Volume::Linear(1.0) } else { bevy_audio::Volume::SILENT }), ..default() });
         bevy_audio::AddAudioSource::add_audio_source::<SpuClip>(&mut app);
@@ -2686,6 +2718,8 @@ fn game_main() {
     if let Some(d) = &a.shots {
         let _ = std::fs::create_dir_all(d);
     }
+    // VR fidelity: mipmapped trilinear 16x anisotropic world textures in VR runs only (flat output unchanged)
+    scooby_recomp::engine::gfx::bevy_adapter::set_vr_textures(vr);
     // P26 R21: GS blending in display space (GAME_LINEAR_BLEND=1 = the old linear-light path)
     scooby_recomp::engine::gfx::bevy_adapter::set_display_space(std::env::var_os("GAME_LINEAR_BLEND").is_none());
     // P40 R3 (B#9): GS subtract 0xa1 as a real ReverseSubtract blend (GAME_SUBBLEND_HW=0: old Multiply approximation)

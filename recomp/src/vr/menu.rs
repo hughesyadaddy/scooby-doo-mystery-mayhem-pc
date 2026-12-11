@@ -79,7 +79,7 @@ pub struct VrMenuSettings {
 
 impl Default for VrMenuSettings {
     fn default() -> Self {
-        VrMenuSettings { warp_index: 0, turn: TurnMode::Snap, snap_angle_deg: 45, vignette: true, hud_mode: HudFollowMode::LazyFollow, msaa: 4, render_scale: 1.0, noclip: false }
+        VrMenuSettings { warp_index: 0, turn: TurnMode::Smooth, snap_angle_deg: 90, vignette: false, hud_mode: HudFollowMode::LazyFollow, msaa: 4, render_scale: 1.0, noclip: false }
     }
 }
 
@@ -868,21 +868,25 @@ mod tests {
     fn comfort_toggles() {
         let mut r = Rig::new();
         r.open();
+        // defaults (Night of 100 Frights / Duff's vr.ini): smooth turn, 90 deg snaps, vignette off
+        assert_eq!((r.s.turn, r.s.snap_angle_deg, r.s.vignette), (TurnMode::Smooth, 90, false));
         r.goto(MenuItem::Turn);
         r.tap(RIGHT);
-        assert_eq!(r.s.turn, TurnMode::Smooth);
-        r.tap(RIGHT);
         assert_eq!(r.s.turn, TurnMode::Snap, "enum lists wrap");
+        r.tap(RIGHT);
+        assert_eq!(r.s.turn, TurnMode::Smooth);
         r.goto(MenuItem::SnapAngle);
+        r.tap(LEFT);
+        r.tap(LEFT);
         r.tap(LEFT);
         assert_eq!(r.s.snap_angle_deg, 30);
         r.tap(LEFT);
         assert_eq!(r.s.snap_angle_deg, 30, "numeric lists clamp");
         r.goto(MenuItem::Vignette);
         r.tap(OK);
-        assert!(!r.s.vignette);
-        r.tap(LEFT);
         assert!(r.s.vignette);
+        r.tap(LEFT);
+        assert!(!r.s.vignette);
         r.goto(MenuItem::Hud);
         r.tap(RIGHT);
         assert_eq!(r.s.hud_mode, HudFollowMode::HeadLocked);
@@ -892,11 +896,13 @@ mod tests {
         assert_eq!(
             r.ev,
             vec![
-                VrMenuEvent::Turn(TurnMode::Smooth),
                 VrMenuEvent::Turn(TurnMode::Snap),
+                VrMenuEvent::Turn(TurnMode::Smooth),
+                VrMenuEvent::SnapAngle(60),
+                VrMenuEvent::SnapAngle(45),
                 VrMenuEvent::SnapAngle(30),
-                VrMenuEvent::Vignette(false),
                 VrMenuEvent::Vignette(true),
+                VrMenuEvent::Vignette(false),
                 VrMenuEvent::HudMode(HudFollowMode::HeadLocked),
                 VrMenuEvent::HudMode(HudFollowMode::LazyFollow),
                 VrMenuEvent::HudMode(HudFollowMode::WorldLocked),

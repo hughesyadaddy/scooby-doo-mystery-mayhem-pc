@@ -22,7 +22,7 @@ use scooby_recomp::vr::input::{VrPad, merge_into, vr_input_system};
 use scooby_recomp::vr::menu::{VrMenuCam, VrMenuEvent, VrMenuOpen, VrMenuSettings, VrMenuVisual, vr_menu_system};
 use scooby_recomp::vr::openxr_backend::resources::OxrViews;
 use scooby_recomp::vr::session;
-use scooby_recomp::vr::stereo::{EyeRole, EyeView, StereoConfig, StereoStats, VrRigPose, VrStageRoot, VrViewAnchor, frustum_hscale_for, max_eye_htan};
+use scooby_recomp::vr::stereo::{EyeRole, EyeStencilWanted, EyeView, StereoConfig, StereoStats, VrRigPose, VrStageRoot, VrViewAnchor, frustum_hscale_for, max_eye_htan};
 use bevy::camera::visibility::RenderLayers;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -70,6 +70,9 @@ impl Plugin for GameVrPlugin {
             .add_systems(Update, apply_vr_pad.after(read_pad).after(vr_input_system).after(vr_menu_system).before(step_runtime))
             .add_systems(Update, menu_actions.after(vr_menu_system))
             .add_systems(Update, repair_menu_visual.after(switch_level))
+            .init_resource::<VrInterp>()
+            .add_systems(Update, interp.after(render_frame).after(eye_shot).before(camera_in))
+            .add_systems(Update, (flat_mirror, restore_flat_window, stencil_wanted.after(render_frame), camera_report))
             .add_systems(Update, camera_in.after(render_frame).before(ComfortRigSystems))
             .add_systems(Update, (rig_pose, vr_frustum).chain().after(ComfortRigSystems))
             .add_systems(Update, (decode_on_overlay, fog_to_eyes).after(render_frame))
@@ -174,9 +177,11 @@ fn repair_menu_visual(mut commands: Commands, visual: Option<Res<VrMenuVisual>>,
     commands.remove_resource::<VrMenuVisual>();
 }
 
-/// Game camera (this frame, after render_frame) + latched head pose -> the comfort rig's input.
-fn camera_in(cam: Query<&Transform, With<GameCam>>, views: Option<Res<OxrViews>>, vr: Res<VrPad>, mut out: ResMut<ComfortCameraIn>) {
-    let Some(t) = cam.iter().next() else { return };
+/// Game camera (this frame, after render_frame; interpolated between logic passes in VR) + latched head pose ->
+/// the comfort rig's input.
+fn camera_in(cam: Query<&Transform, With<GameCam>>, it: Res<VrInterp>, views: Option<Res<OxrViews>>, vr: Res<VrPad>, mut out: ResMut<ComfortCameraIn>) {
+    let Some(raw) = cam.iter().next() else { return };
+    let t = it.cam_now.as_ref().unwrap_or(raw);
     let hmd = views.as_deref().and_then(head_from_views).map(|h| (h.position, h.rotation));
     let stick = |v: u8| (v as f32 - 128.0) / 127.0;
     let move_amount = Vec2::new(stick(vr.0.lx), stick(vr.0.ly)).length().min(1.0);
@@ -330,9 +335,23 @@ fn eye_shot(
     stats: Res<StereoStats>,
     mut images: ResMut<Assets<Image>>,
     eyes: Query<(&EyeView, &Transform, &Projection, &RenderLayers, Option<&bevy::pbr::DistanceFog>), Without<EyeShotCam>>,
-    mut shot_cams: Query<(&EyeShotCam, &mut Transform, &mut Projection), Without<EyeView>>,
+    mut shot_cams: Query<(&EyeShotCam, &mut Transform, &mut Projection, &mut Camera), Without<EyeView>>,
     mut st: Local<(bool, Option<Handle<Image>>, usize)>,
+    mut off_in: Local<u32>,
 ) {
+    // VR smoothness: the capture's world camera is a third full scene pass: it renders only for the frames just
+    // before a capture (it used to run every frame of a test run and skewed the pacing numbers). The overlay
+    // capture camera stays on: the display-decode pass must keep its camera count.
+    if *off_in > 0 {
+        *off_in -= 1;
+    }
+    if *off_in == 1 {
+        for (sc, _, _, mut c) in &mut shot_cams {
+            if sc.0 == EyeRole::Game && c.is_active {
+                c.is_active = false;
+            }
+        }
+    }
     if st.0 {
         return;
     }
@@ -358,7 +377,7 @@ fn eye_shot(
             let clear = if role == EyeRole::Game { bevy::camera::ClearColorConfig::Default } else { bevy::camera::ClearColorConfig::None };
             let mut c = commands.spawn((
                 Camera3d::default(),
-                Camera { order, clear_color: clear, ..default() },
+                Camera { order, clear_color: clear, is_active: role != EyeRole::Game, ..default() },
                 bevy::camera::RenderTarget::Image(hnd.clone().into()),
                 src.2.clone(),
                 Msaa::Sample4,
@@ -378,16 +397,21 @@ fn eye_shot(
         st.1 = Some(hnd);
         return;
     }
-    for (sc, mut t, mut p) in &mut shot_cams {
+    for (sc, mut t, mut p, mut c) in &mut shot_cams {
         let src = if sc.0 == EyeRole::Game { game } else { over };
         *t = *src.1;
         *p = src.2.clone();
+        let on = sc.0 != EyeRole::Game || stats.xr_frames + 3 >= at;
+        if c.is_active != on {
+            c.is_active = on;
+        }
     }
     if stats.xr_frames < at {
         return;
     }
     let path = shot_path(&path, at, ats.len());
     st.2 += 1;
+    *off_in = 6;
     eprintln!("game: VR left-eye screenshot -> {} (OpenXR frame {})", path.display(), stats.xr_frames);
     commands.spawn(Screenshot::image(st.1.clone().unwrap())).observe(save_to_disk(path));
 }
@@ -457,6 +481,21 @@ mod tests {
     }
 
     #[test]
+    fn interp_lerps_and_detects_jumps() {
+        let a = Transform::from_xyz(0.0, 0.0, 0.0);
+        let b = Transform::from_xyz(1.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.4));
+        let m = lerp_tf(&a, &b, 0.5);
+        assert!((m.translation.x - 0.5).abs() < 1e-5);
+        assert!((m.rotation.angle_between(Quat::from_rotation_y(0.2))).abs() < 1e-4);
+        assert_eq!(lerp_tf(&a, &b, 1.0).translation, b.translation);
+        assert_eq!(lerp_tf(&a, &b, 7.0).translation, b.translation, "alpha clamps");
+        assert!(!is_jump(&a, &b, ENT_JUMP_UNITS, ENT_JUMP_RAD));
+        assert!(is_jump(&a, &Transform::from_xyz(10.0, 0.0, 0.0), ENT_JUMP_UNITS, ENT_JUMP_RAD), "teleport");
+        assert!(is_jump(&a, &a.with_rotation(Quat::from_rotation_y(2.0)), ENT_JUMP_UNITS, ENT_JUMP_RAD), "snap turn");
+        assert!(is_jump(&a, &a.with_scale(Vec3::splat(3.0)), ENT_JUMP_UNITS, ENT_JUMP_RAD), "scale pop");
+    }
+
+    #[test]
     fn frustum_covers_eyes_and_head_look() {
         let d = |x: f32| x.to_radians();
         let fov = [[d(-54.0), d(40.0), d(44.0), d(-50.0)], [d(-40.0), d(54.0), d(44.0), d(-50.0)]];
@@ -469,5 +508,163 @@ mod tests {
         assert!(h2 > h && v2 > v);
         let (h3, _) = frustum_scales(&fov, d(80.0), vw);
         assert!(h3.is_finite() && h3 <= d(89.0).tan() / vw[0] + 1e-3);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// VR smoothness (vr/smoothness-fidelity): Night of 100 Frights renders every headset frame with the fresh pose and
+// never lets the game's own cadence show. Mystery Mayhem's logic + draw list run once per 2 vsyncs (30 Hz, like the
+// PS2), so at 72/90/120 Hz the camera and actors stood still for 2-4 headset frames, then jumped: "jumpy".
+
+/// Desktop mirror window size in VR (game.rs uses the same value).
+#[allow(dead_code)]
+pub(crate) const MIRROR_RES: (u32, u32) = (1440, 1080);
+/// A draw-list object moving more than this (game units) or turning more than [`ENT_JUMP_RAD`] in one logic pass
+/// teleported: show the new pose at once instead of sliding there.
+pub(crate) const ENT_JUMP_UNITS: f32 = 3.0;
+pub(crate) const ENT_JUMP_RAD: f32 = 1.2;
+
+/// Interpolation state: the game camera and every moving draw-list entity between the last two logic passes.
+#[derive(Resource, Default)]
+pub(crate) struct VrInterp {
+    seq: u64,
+    cam: Option<(Transform, Transform)>,
+    /// the interpolated game camera of this frame (None outside a VR session: camera_in uses the raw camera)
+    pub(crate) cam_now: Option<Transform>,
+    ents: HashMap<Entity, (Transform, Transform)>,
+}
+
+/// Pure: a by t (0..1) toward b (lerp position / scale, slerp rotation).
+pub(crate) fn lerp_tf(a: &Transform, b: &Transform, t: f32) -> Transform {
+    let t = t.clamp(0.0, 1.0);
+    Transform { translation: a.translation.lerp(b.translation, t), rotation: a.rotation.slerp(b.rotation, t).normalize(), scale: a.scale.lerp(b.scale, t) }
+}
+
+/// Pure: a -> b is a cut / teleport (too far, too much turn or a scale pop), not motion to smooth.
+pub(crate) fn is_jump(a: &Transform, b: &Transform, max_dist: f32, max_angle: f32) -> bool {
+    let ang = a.rotation.angle_between(b.rotation);
+    (b.translation - a.translation).length() > max_dist || !ang.is_finite() || ang > max_angle || (b.scale - a.scale).abs().max_element() > 0.5 * a.scale.abs().max_element().max(1e-3)
+}
+
+/// After render_frame: on a new logic pass shift (prev, curr) for the game camera and the draw-list entities;
+/// every frame show prev -> curr at `Game::interp_alpha` (one logic pass behind, like any fixed-step
+/// interpolation; the head pose itself is never delayed). Headless / scripted pacing has alpha 1 (= curr).
+fn interp(game: Res<Game>, comfort: Res<ComfortSettings>, mut st: ResMut<VrInterp>, cam: Query<&Transform, (With<GameCam>, Without<DrawListEntity>)>, mut ents: Query<(Entity, &DrawListEntity, &mut Transform, &Visibility), Without<GameCam>>) {
+    if !session::active() || std::env::var_os("SCOOBY_VR_NO_INTERP").is_some() {
+        if st.cam.is_some() || !st.ents.is_empty() || st.cam_now.is_some() {
+            *st = VrInterp { seq: game.render_seq, ..default() };
+        }
+        return;
+    }
+    let st = &mut *st;
+    if game.render_seq != st.seq {
+        st.seq = game.render_seq;
+        if let Some(c) = cam.iter().next().copied() {
+            let cut_ang = comfort.cut_angle_deg.to_radians();
+            st.cam = Some(match st.cam {
+                Some((_, last)) if !is_jump(&last, &c, comfort.cut_distance, cut_ang) => (last, c),
+                _ => (c, c),
+            });
+        }
+        let old = std::mem::take(&mut st.ents);
+        for (e, d, t, vis) in &ents {
+            if d.owner >= HUD_OWNER || *vis == Visibility::Hidden {
+                continue;
+            }
+            let cur = *t;
+            let prev = old.get(&e).map(|x| x.1).filter(|p| !is_jump(p, &cur, ENT_JUMP_UNITS, ENT_JUMP_RAD)).unwrap_or(cur);
+            st.ents.insert(e, (prev, cur));
+        }
+    }
+    let a = game.interp_alpha;
+    for (e, (p, c)) in st.ents.iter() {
+        if p == c {
+            continue;
+        }
+        if let Ok((_, _, mut t, _)) = ents.get_mut(*e) {
+            let v = lerp_tf(p, c, a);
+            if *t != v {
+                *t = v;
+            }
+        }
+    }
+    st.cam_now = st.cam.map(|(p, c)| lerp_tf(&p, &c, a));
+}
+
+/// While the headset session runs the flat game view (a second full scene render into the desktop window) is
+/// off: the window keeps the last image. `SCOOBY_VR_MIRROR=1` keeps rendering it.
+fn flat_mirror(mut q: Query<&mut Camera, Or<(With<GameCam>, With<crate::game_cams::StencilCam>)>>) {
+    static MIRROR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *MIRROR.get_or_init(|| std::env::var("SCOOBY_VR_MIRROR").is_ok_and(|v| v == "1"));
+    let on = keep || !session::active();
+    for mut c in &mut q {
+        if c.is_active != on {
+            c.is_active = on;
+        }
+    }
+}
+
+/// VR never came up (no OpenXR instance after 5 s, or no session after 90 s): give the player the window from
+/// settings.toml back (mode, size, vsync) instead of the small VR mirror.
+fn restore_flat_window(time: Res<Time<Real>>, instance: Option<Res<scooby_recomp::vr::openxr_backend::resources::OxrInstance>>, mut done: Local<bool>, mut windows: Query<&mut Window>) {
+    if *done || windows.is_empty() {
+        return;
+    }
+    if session::active() {
+        *done = true;
+        return;
+    }
+    let t = time.elapsed_secs();
+    if !((instance.is_none() && t > 5.0) || t > 90.0) {
+        return;
+    }
+    *done = true;
+    game_settings::VR_MIRROR.store(false, Ordering::Relaxed);
+    let s = game_settings::get();
+    eprintln!("game: VR did not start: restoring the {:?} window", s.graphics.window_mode);
+    for mut w in &mut windows {
+        w.mode = game_settings::window_mode(s.graphics.window_mode);
+        w.present_mode = game_settings::present_mode(s.graphics.vsync);
+        if let Some((x, y)) = s.graphics.resolution {
+            w.resolution.set(x as f32, y as f32);
+        }
+    }
+}
+
+/// Frames the eye stencil cameras stay on after the last stencil-writing object (the mask gets cleared).
+const STENCIL_TAIL_FRAMES: u32 = 3;
+
+/// The eye stencil-mask cameras run only while a stencil-writing object (STENCIL_LAYER) is drawn, plus a short
+/// tail. `SCOOBY_VR_STENCIL_ALWAYS=1` keeps them on.
+fn stencil_wanted(q: Query<(&RenderLayers, Option<&Visibility>), (With<Mesh3d>, Without<Camera>)>, mut want: ResMut<EyeStencilWanted>, mut idle: Local<u32>) {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let always = *ALWAYS.get_or_init(|| std::env::var("SCOOBY_VR_STENCIL_ALWAYS").is_ok_and(|v| v == "1"));
+    let layer = RenderLayers::layer(STENCIL_LAYER);
+    let any = always || q.iter().any(|(l, v)| v != Some(&Visibility::Hidden) && l.intersects(&layer));
+    *idle = if any { 0 } else { idle.saturating_add(1) };
+    let on = *idle <= STENCIL_TAIL_FRAMES;
+    if want.0 != on {
+        want.0 = on;
+    }
+}
+
+/// Test evidence: `SCOOBY_VR_CAMS=<frame>` lists the active cameras once at that OpenXR frame (render-world cost).
+fn camera_report(stats: Res<StereoStats>, cams: Query<(&Camera, Option<&RenderLayers>, Option<&Msaa>, Option<&EyeView>, Option<&Name>)>, mut done: Local<bool>) {
+    if *done {
+        return;
+    }
+    let Some(at) = std::env::var("SCOOBY_VR_CAMS").ok().and_then(|v| v.parse::<u64>().ok()) else {
+        *done = true;
+        return;
+    };
+    if stats.xr_frames < at {
+        return;
+    }
+    *done = true;
+    for (c, l, m, ev, n) in &cams {
+        eprintln!(
+            "game: VR camera order {} active {} layers {:?} msaa {:?} eye {:?} name {:?} size {:?}",
+            c.order, c.is_active, l, m, ev.map(|e| (e.eye, e.role)), n.map(|n| n.as_str()), c.physical_target_size()
+        );
     }
 }
