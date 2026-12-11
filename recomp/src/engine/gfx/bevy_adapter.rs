@@ -98,7 +98,79 @@ pub fn texture_to_image(t: &RwTexture) -> Image {
         RenderAssetUsages::default(),
     );
     img.sampler = rw_sampler(t.filter_addressing);
+    // VR fidelity (Night of 100 Frights recipe): the PS2 textures carry one level only, so floors and walls
+    // shimmer at the headset's resolution. VR runs get a full mip chain + trilinear + 16x anisotropic
+    // filtering on the bilinear (linear-filtered) textures; the flat output is unchanged.
+    if vr_textures() && t.width > 1 && t.height > 1 && (t.filter_addressing & 0xff) != 1 && (t.filter_addressing & 0xff) != 3 {
+        let (data, levels) = build_mip_chain(t.width, t.height, &t.rgba);
+        img.data = Some(data);
+        img.texture_descriptor.mip_level_count = levels;
+        if let bevy_image::ImageSampler::Descriptor(d) = &mut img.sampler {
+            use bevy_image::ImageFilterMode as F;
+            d.mag_filter = F::Linear;
+            d.min_filter = F::Linear;
+            d.mipmap_filter = F::Linear;
+            d.anisotropy_clamp = VR_ANISOTROPY;
+        }
+    }
     img
+}
+
+/// VR fidelity: anisotropic filtering of the VR textures (wgpu clamps it to the adapter's maximum).
+pub const VR_ANISOTROPY: u16 = 16;
+static VR_TEXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// VR runs (game `--vr`): mipmapped, trilinear, anisotropic world textures (see [`texture_to_image`]).
+pub fn set_vr_textures(on: bool) {
+    VR_TEXTURES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn vr_textures() -> bool {
+    VR_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// RGBA8 mip chain, level 0 first (layer-major order as `Image::data` wants it). Box filter in the texture's
+/// own (display) space like the GS samples it; colour weighted by alpha so transparent texels do not bleed dark
+/// fringes; textures with cut-out alpha only (0 / 255) keep binary alpha (threshold 50%) so leaves and fences
+/// do not fade out in the distance.
+pub fn build_mip_chain(w: u32, h: u32, rgba: &[u8]) -> (Vec<u8>, u32) {
+    let binary = rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] >= 250) && rgba.chunks_exact(4).any(|p| p[3] == 0);
+    let mut out = rgba.to_vec();
+    let (mut cw, mut ch) = (w as usize, h as usize);
+    let mut cur = rgba.to_vec();
+    let mut levels = 1u32;
+    while cw > 1 || ch > 1 {
+        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+        let mut next = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (mut acc, mut a_sum, mut n) = ([0u32; 3], 0u32, 0u32);
+                let mut plain = [0u32; 3];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let sx = (x * 2 + dx).min(cw - 1);
+                    let sy = (y * 2 + dy).min(ch - 1);
+                    let i = (sy * cw + sx) * 4;
+                    let a = cur[i + 3] as u32;
+                    for c in 0..3 {
+                        acc[c] += cur[i + c] as u32 * a;
+                        plain[c] += cur[i + c] as u32;
+                    }
+                    a_sum += a;
+                    n += 1;
+                }
+                let o = (y * nw + x) * 4;
+                for c in 0..3 {
+                    next[o + c] = if a_sum > 0 { ((acc[c] + a_sum / 2) / a_sum) as u8 } else { ((plain[c] + n / 2) / n) as u8 };
+                }
+                let a = (a_sum + n / 2) / n;
+                next[o + 3] = if binary { if a >= 128 { 255 } else { 0 } } else { a as u8 };
+            }
+        }
+        out.extend_from_slice(&next);
+        cur = next;
+        cw = nw;
+        ch = nh;
+        levels += 1;
+    }
+    (out, levels)
 }
 
 /// RwTextureFilterMode (low byte) / RwTextureAddressMode U (bits 8-11), V (bits 12-15) -> sampler.
@@ -1519,5 +1591,28 @@ mod tests {
         // a light appeared -> every sector
         let more = vec![amb, old[1].clone(), pt([9.0, 9.0, 9.0], 1.0)];
         assert!(relight_spheres(&prev, &key(&more), &more).is_none());
+    }
+}
+
+#[cfg(test)]
+mod vr_mip_tests {
+    use super::*;
+
+    #[test]
+    fn mip_chain_sizes_and_alpha() {
+        // 4x2 red / transparent-black checker: colour ignores the transparent texels, cut-out alpha stays binary
+        let mut px = Vec::new();
+        for i in 0..8 {
+            px.extend_from_slice(if i % 2 == 0 { &[255, 0, 0, 255] } else { &[0, 0, 0, 0] });
+        }
+        let (d, n) = build_mip_chain(4, 2, &px);
+        assert_eq!(n, 3, "4x2 -> 2x1 -> 1x1");
+        assert_eq!(d.len(), (8 + 2 + 1) * 4);
+        assert_eq!(&d[32..36], &[255, 0, 0, 255], "alpha-weighted colour, 50% coverage -> opaque");
+        // odd sizes clamp at the edge
+        let (d2, n2) = build_mip_chain(3, 5, &vec![200u8; 3 * 5 * 4]);
+        assert_eq!(n2, 3, "3x5 -> 1x2 -> 1x1");
+        assert_eq!(d2.len(), (15 + 2 + 1) * 4);
+        assert!(d2.iter().all(|&v| v == 200));
     }
 }

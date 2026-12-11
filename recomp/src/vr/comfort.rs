@@ -113,14 +113,15 @@ pub struct ComfortSettings {
 impl Default for ComfortSettings {
     fn default() -> Self {
         ComfortSettings {
-            turn_mode: TurnMode::Snap,
-            snap_degrees: 45.0,
+            // VR smoothness: Night of 100 Frights / Duff's live vr.ini: smooth turn 90 deg/s (snap = 90 deg), no vignette
+            turn_mode: TurnMode::Smooth,
+            snap_degrees: 90.0,
             smooth_degrees_per_s: 90.0,
             snap_threshold: 0.7,
             snap_rearm: 0.3,
             smooth_deadzone: 0.2,
             snap_blink_s: 0.06,
-            vignette: true,
+            vignette: false,
             vignette_strength: 0.6,
             vignette_rise_per_s: 8.0,
             vignette_fall_per_s: 3.0,
@@ -638,7 +639,7 @@ mod tests {
 
     #[test]
     fn recenter_resets_yaw_position_and_turn() {
-        let s = ComfortSettings::default();
+        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..ComfortSettings::default() };
         let mut rig = ComfortRig::default();
         let base = ComfortInput { hmd: Some((Vec3::new(0.0, 1.2, 0.0), Quat::IDENTITY)), ..Default::default() };
         rig.update(&s, &base);
@@ -656,7 +657,7 @@ mod tests {
 
     #[test]
     fn snap_turn_is_one_45_per_flick() {
-        let s = ComfortSettings::default();
+        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..ComfortSettings::default() };
         let mut rig = ComfortRig::default();
         let mut snaps = 0;
         // hold full right for 1 s: exactly one snap
@@ -710,7 +711,7 @@ mod tests {
 
     #[test]
     fn vignette_ramps_with_motion_and_clears_in_menus() {
-        let s = ComfortSettings { turn_mode: TurnMode::Smooth, ..Default::default() };
+        let s = ComfortSettings { turn_mode: TurnMode::Smooth, vignette: true, ..Default::default() };
         let mut rig = ComfortRig::default();
         let mut v = vec![];
         for _ in 0..45 {

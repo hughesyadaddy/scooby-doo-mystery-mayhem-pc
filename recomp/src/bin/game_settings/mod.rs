@@ -116,7 +116,7 @@ fn fit_fullscreen(mut done: Local<u32>, mut windows: Query<&mut Window>, monitor
     use bevy::window::{MonitorSelection, VideoModeSelection};
     let g = GEN.load(Relaxed);
     let s = get();
-    if *done == g || s.graphics.window_mode != WindowMode::Fullscreen || monitors.is_empty() {
+    if *done == g || s.graphics.window_mode != WindowMode::Fullscreen || monitors.is_empty() || VR_MIRROR.load(Relaxed) {
         return;
     }
     *done = g;
@@ -132,6 +132,10 @@ fn fit_fullscreen(mut done: Local<u32>, mut windows: Query<&mut Window>, monitor
         }
     }
 }
+
+/// VR smoothness: the window is the small no-vsync VR mirror (main() / game_vr): the live window settings leave it
+/// alone (a vsynced or 7680x2160 borderless window would fight xrWaitFrame for the GPU) until VR gives up.
+pub static VR_MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn present_mode(vsync: bool) -> bevy::window::PresentMode {
     if vsync { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::AutoNoVsync }
@@ -158,8 +162,8 @@ fn apply_live(mut seen: Local<u32>, mut windows: Query<&mut Window>, ctl: Option
     if let Some(mut c) = ctl {
         c.0 = s.controls.clone();
     }
-    if first {
-        return; // start-up values are set in main() (CLI flags win)
+    if first || VR_MIRROR.load(Relaxed) {
+        return; // start-up values are set in main() (CLI flags win); VR keeps its mirror window
     }
     for mut w in &mut windows {
         let m = window_mode(s.graphics.window_mode);
