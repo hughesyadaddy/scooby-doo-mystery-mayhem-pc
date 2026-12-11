@@ -528,7 +528,10 @@ pub fn sync_hud_quad_mesh(
     let mat = mats.add(StandardMaterial {
         base_color_texture: Some(target.0.clone()),
         unlit: true,
-        alpha_mode: AlphaMode::Blend,
+        // VR polish 1: the routed cameras alpha-blend onto a transparent clear, so the image holds premultiplied
+        // colour (rgb already x alpha; additive HUD pixels keep alpha 0). Blend would multiply by alpha again:
+        // dark fringes, dim semi-transparent HUD art and invisible additive glows.
+        alpha_mode: AlphaMode::Premultiplied,
         double_sided: true,
         cull_mode: None,
         ..default()

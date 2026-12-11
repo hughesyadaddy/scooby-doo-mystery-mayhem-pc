@@ -646,8 +646,12 @@ pub fn heroDoTestForOnFloor(e: &mut Engine, param_1: Ptr) -> LResult<u32> {
             falling = true;
         }
     }
+    // PC port (not in the original): noclip never kills (engine::NOCLIP_GUARD; courage untouched)
+    if falling && crate::engine::noclip_guard() {
+        falling = false;
+    }
     if e.r32(GB0(e) + 0x34) & 0x10 != 0 {
-        if !falling && (!partner_gate || e.r32(GB0(e) + 0x34) & 0x100 == 0) {
+        if !falling && !crate::engine::noclip_guard() && (!partner_gate || e.r32(GB0(e) + 0x34) & 0x100 == 0) {
             let p = e.r32(param_1 + 0x180);
             APIphysic::GetVelocity(e, p, d70);
             let types = APIgameobj::SendMessageTo(e, p, NULL, 0x8b, 0, NULL) | 3;
