@@ -6,6 +6,7 @@
 //! clip repeat). Streams decode their ADPCM incrementally (the IOP streamed STREAM VAGs in chunks).
 use std::sync::Arc;
 use super::adsr::envelope;
+use super::streamio::{Fetch, StreamView};
 use super::vag::FILTERS;
 
 /// Sample data of a voice.
@@ -18,6 +19,10 @@ pub enum SpuData {
     /// A4: one channel (0 = L, 1 = R) of an interleaved stereo music stream (.INT, whole file incl.
     /// the A2M header): see `INT_INTERLEAVE`
     Interleaved(Arc<[u8]>, u8),
+    /// Shard A: a STREAM file still being read (streamio::StreamBuf window): plays from the bytes
+    /// already in while the loader reads ahead. None = plain ADPCM body (the view is the VAG body),
+    /// Some(ch) = channel of an interleaved .INT (the view is the whole file incl. the A2M header).
+    Streamed(StreamView, Option<u8>),
 }
 
 /// A4: .INT music = 0x30-byte header ('A2M\0' 'PS2\0', +0x10 rate BE = 44100) then SPU ADPCM
@@ -34,9 +39,17 @@ pub fn is_interleaved(f: &[u8]) -> bool {
 }
 
 /// Incremental SPU ADPCM decoder with SPU2 loop semantics.
+/// Shard A: where an AdpcmStream reads its blocks.
+#[derive(Clone)]
+enum Bytes {
+    Whole(Arc<[u8]>),
+    /// partially loaded stream file: missing blocks play as silence until they arrive
+    Stream(StreamView),
+}
+
 #[derive(Clone)]
 pub struct AdpcmStream {
-    data: Arc<[u8]>,
+    data: Bytes,
     pos: usize,
     hist: (i32, i32),
     buf: [i16; 28],
@@ -54,7 +67,17 @@ pub struct AdpcmStream {
 impl AdpcmStream {
     pub fn new(data: Arc<[u8]>, force_loop: bool) -> Self {
         let len = data.len();
-        AdpcmStream { data, pos: 0, hist: (0, 0), buf: [0; 28], bi: 28, lsa: None, force_loop, done: false, ch: None, len }
+        AdpcmStream { data: Bytes::Whole(data), pos: 0, hist: (0, 0), buf: [0; 28], bi: 28, lsa: None, force_loop, done: false, ch: None, len }
+    }
+    /// Shard A: a stream file window that may still be loading (see `SpuData::Streamed`). A block
+    /// that is not in yet plays 28 samples of silence and is decoded once it arrives (an IOP
+    /// stream-buffer underrun); a failed file ends the voice.
+    pub fn streamed(view: StreamView, ch: Option<u8>, force_loop: bool) -> Self {
+        let len = match ch {
+            Some(_) => (view.len.saturating_sub(INT_HEADER) / (2 * INT_INTERLEAVE)) * INT_INTERLEAVE,
+            None => view.len,
+        };
+        AdpcmStream { data: Bytes::Stream(view), pos: 0, hist: (0, 0), buf: [0; 28], bi: 28, lsa: None, force_loop, done: false, ch: ch.map(|c| c.min(1) as usize), len }
     }
     /// A4: channel `ch` of an interleaved .INT file (see INT_INTERLEAVE). The IOP refills both SPU
     /// voices from the file chunk by chunk; each voice decodes its channel continuously (history
@@ -62,6 +85,10 @@ impl AdpcmStream {
     pub fn interleaved(data: Arc<[u8]>, ch: u8, force_loop: bool) -> Self {
         let len = (data.len().saturating_sub(INT_HEADER) / (2 * INT_INTERLEAVE)) * INT_INTERLEAVE;
         AdpcmStream { ch: Some(ch.min(1) as usize), len, ..Self::new(data, force_loop) }
+    }
+    /// logical data length (bytes of this channel)
+    pub fn data_len(&self) -> usize {
+        self.len
     }
     fn phys(&self, pos: usize) -> usize {
         match self.ch {
@@ -78,7 +105,22 @@ impl AdpcmStream {
             self.pos = self.lsa.unwrap_or(0);
         }
         let o = self.phys(self.pos);
-        let Some(blk) = self.data.get(o..o + 16) else { return false };
+        let blk: [u8; 16] = match &self.data {
+            Bytes::Whole(d) => match d.get(o..o + 16) {
+                Some(b) => b.try_into().unwrap(),
+                None => return false,
+            },
+            Bytes::Stream(v) => match v.fetch16(o) {
+                Fetch::Ready(b) => b,
+                Fetch::End => return false,
+                Fetch::Pending => {
+                    // not read yet: silence now, the same block again on the next call
+                    self.buf = [0; 28];
+                    self.bi = 0;
+                    return true;
+                }
+            },
+        };
         let shift = (blk[0] & 0x0f) as i32;
         let [f0, f1] = FILTERS[((blk[0] >> 4) as usize).min(4)];
         let flags = blk[1];
@@ -178,6 +220,11 @@ impl SpuVoice {
                 let n = a.len / 16 * 28;
                 (Src::Adpcm(a), n)
             }
+            SpuData::Streamed(view, ch) => {
+                let a = AdpcmStream::streamed(view, ch, looped);
+                let n = a.len / 16 * 28;
+                (Src::Adpcm(a), n)
+            }
         };
         let step = rate as f64 * pitch as f64 / 48000.0;
         let ticks = if looped { ENV_TICKS } else { ((len as f64 / step.max(1e-9)).ceil() as usize).clamp(1, ENV_TICKS) };
@@ -215,6 +262,79 @@ impl Iterator for SpuVoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blocks(n: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed;
+        (0..n).flat_map(|i| {
+            let mut b = [0u8; 16];
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            b[0] = (s % 5) as u8 * 16 + (s % 12) as u8;
+            for (k, x) in b[2..].iter_mut().enumerate() { *x = (s >> (k % 4 * 8)) as u8 ^ k as u8; }
+            if i + 1 == n { b[1] = 1; }
+            b
+        }).collect()
+    }
+
+    /// Shard A: a fully loaded streamed window decodes sample-exact like the whole-file stream.
+    #[test]
+    fn streamed_complete_matches_whole() {
+        use super::super::streamio::StreamBuf;
+        let body = blocks(3000, 7);
+        let mut file = vec![0u8; 0x30];
+        file.extend_from_slice(&body);
+        let buf = Arc::new(StreamBuf::from_bytes("T.VAG", &file));
+        let view = StreamView { buf, base: 0x30, len: body.len() };
+        let a: Vec<i16> = AdpcmStream::new(body.clone().into(), false).collect();
+        let b: Vec<i16> = AdpcmStream::streamed(view.clone(), None, false).collect();
+        assert_eq!(a, b);
+        let va: Vec<i16> = SpuVoice::new(SpuData::Adpcm(body.into()), 22050, 1.0, 0, false, 0.0).collect();
+        let vb: Vec<i16> = SpuVoice::new(SpuData::Streamed(view, None), 22050, 1.0, 0, false, 0.0).collect();
+        assert_eq!(va, vb);
+    }
+
+    /// Shard A: interleaved .INT through a streamed window == SpuData::Interleaved.
+    #[test]
+    fn streamed_interleaved_matches_whole() {
+        use super::super::streamio::StreamBuf;
+        let mut file = vec![0u8; INT_HEADER];
+        file[0..8].copy_from_slice(b"A2M\0PS2\0");
+        file.extend_from_slice(&blocks(2 * 2 * INT_INTERLEAVE / 16, 3));
+        let whole: Arc<[u8]> = file.clone().into();
+        let buf = Arc::new(StreamBuf::from_bytes("M.INT", &file));
+        for ch in 0..2u8 {
+            let view = StreamView { buf: buf.clone(), base: 0, len: file.len() };
+            let a: Vec<i16> = AdpcmStream::interleaved(whole.clone(), ch, false).collect();
+            let b: Vec<i16> = AdpcmStream::streamed(view, Some(ch), false).collect();
+            assert_eq!(a.len(), 2 * INT_INTERLEAVE / 16 * 28);
+            assert_eq!(a, b);
+        }
+    }
+
+    /// Shard A: playback starts on partial data; missing blocks are silence, then the decode
+    /// resumes exactly where it stopped once the loader catches up (no sample lost or skipped).
+    #[test]
+    fn streamed_partial_underrun_resumes() {
+        use super::super::streamio::{StreamBuf, CHUNK};
+        let body = blocks(CHUNK * 3 / 16, 11);
+        let buf = Arc::new(StreamBuf::new("P.VAG", body.len()));
+        buf_put(&buf, 0, &body[..CHUNK]);
+        let view = StreamView { buf: buf.clone(), base: 0, len: body.len() };
+        let whole: Vec<i16> = AdpcmStream::new(body.clone().into(), false).collect();
+        let mut s = AdpcmStream::streamed(view, None, false);
+        let n1 = CHUNK / 16 * 28;
+        let first: Vec<i16> = (&mut s).take(n1).collect();
+        assert_eq!(first, whole[..n1]);
+        // starved: 10 blocks of silence, no progress
+        let gap: Vec<i16> = (&mut s).take(280).collect();
+        assert!(gap.iter().all(|&x| x == 0));
+        buf_put(&buf, CHUNK, &body[CHUNK..]);
+        let rest: Vec<i16> = s.collect();
+        assert_eq!(rest, whole[n1..]);
+    }
+
+    fn buf_put(b: &super::super::streamio::StreamBuf, off: usize, d: &[u8]) {
+        b.test_put(off, d);
+    }
 
     /// P36 R8: audio callback budget under load. Worst case = all 48 SPU channels busy, each split
     /// into its L/R host source (96 SpuVoice ADPCM decoders, stream-style), for one device buffer

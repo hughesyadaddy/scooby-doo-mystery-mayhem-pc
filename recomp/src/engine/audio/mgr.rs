@@ -7,7 +7,7 @@
 //! SOUND_FindFreeSPUChannelBalanceLoad (48 channels, 24/core, no priority/stealing).
 //! REPLACEMENT: SPU keying/timing -> `Update` retires voices by decoded length.
 #![allow(non_snake_case)]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use super::adsr::SOUND_GetFinalADSROfSample;
 use super::bank::SoundBank;
@@ -153,6 +153,11 @@ pub struct EFNewAudioMgr {
     pub updates: u32,
     /// P36: last `Voice::serial` handed out
     pub next_serial: u32,
+    /// Shard A: serials of STREAM voices keyed on by the game whose file data the host has not got
+    /// yet (set by the host every frame). Their clock does not run, so a short voice line can't
+    /// "complete" before it was ever heard (the IOP likewise only counted a stream from the moment
+    /// its first buffer was keyed on); volumes still update.
+    pub stream_hold: HashSet<u32>,
 }
 
 impl EFNewAudioMgr {
@@ -396,6 +401,10 @@ impl EFNewAudioMgr {
         let mut done = Vec::new();
         vs.retain_mut(|v| {
             if v.paused { return true; }
+            if self.stream_hold.contains(&v.serial) {
+                self.mix(v, 1.0, geo);
+                return true;
+            }
             v.time += dt;
             self.mix(v, 1.0, geo);
             let end = !v.looped && len_of(v).map_or(false, |l| v.time >= v.delay + l / v.pitch.max(1e-6));
@@ -613,6 +622,35 @@ mod p36_tests {
         m.spu[7] = false;
         assert_eq!(m.alloc_channel(), Some(7), "a freed channel goes to the next (virtual) voice");
         assert_eq!(m.alloc_channel(), None);
+    }
+
+    /// Shard A: a held stream voice (data not loaded yet) keeps its clock at 0 and never completes;
+    /// once released it plays its full length from there.
+    #[test]
+    fn stream_hold_keeps_voice_until_released() {
+        let mut m = EFNewAudioMgr::new();
+        let v = Voice {
+            handle: 0, event_id: 0, owner: 0, source_event: 0, bank: 2, playback: 0, sample: 0, stream: Some("STREAM/X.VAG".into()), sample_rate: 22050,
+            volume: 1.0, pan: 0.0, left: 1.0, right: 1.0, pitch: 1.0, delay: 0.0, adsr: 0, channel: None, looped: false, paused: false, virt: false,
+            time: 0.0, inst: EventInst::default(), serial: 7,
+        };
+        m.voices.push(v);
+        m.stream_hold.insert(7);
+        let len = |_: &Voice| Some(0.5f32);
+        for _ in 0..600 {
+            m.Update(1.0 / 60.0, &len);
+        }
+        assert_eq!(m.voices.len(), 1, "held voice must not complete");
+        assert_eq!(m.voices[0].time, 0.0);
+        m.stream_hold.clear();
+        for _ in 0..29 {
+            m.Update(1.0 / 60.0, &len);
+        }
+        assert_eq!(m.voices.len(), 1, "released voice plays its length");
+        for _ in 0..3 {
+            m.Update(1.0 / 60.0, &len);
+        }
+        assert!(m.voices.is_empty());
     }
 }
 
