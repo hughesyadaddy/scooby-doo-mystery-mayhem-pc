@@ -394,3 +394,62 @@ pub fn BootMovie(boot_pss_name: Option<&str>, pal: bool, read: impl FnOnce(&str)
 pub fn iso_path(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shard V (Wave 1): every MOVIES\*.PSS on the disc decodes end to end through the real
+    /// MpegPlay path (decoder thread, blocking pull), shows pictures that are not all black and has a
+    /// track 0 (EN) soundtrack; the EN/FR movies also have track 1 (FR). Needs the disc: ignored;
+    /// `SCOOBY_TEST_ISO=<iso> cargo test --release --lib video::tests::all_disc_movies_decode -- --ignored`
+    /// (the ISO is read in place, e.g. from the NAS).
+    #[test]
+    #[ignore]
+    fn all_disc_movies_decode() {
+        let Some(iso) = std::env::var_os("SCOOBY_TEST_ISO") else {
+            eprintln!("SKIP all_disc_movies_decode: SCOOBY_TEST_ISO not set");
+            return;
+        };
+        let fs = std::sync::Arc::new(crate::engine::iso::IsoFs::open(&iso).expect("open ISO"));
+        let mut names: Vec<String> = fs.names().filter(|n| n.to_ascii_uppercase().ends_with(".PSS")).map(str::to_string).collect();
+        names.sort();
+        assert!(!names.is_empty(), "no .PSS movies on the disc");
+        let mut bad = Vec::new();
+        for n in &names {
+            let d = fs.read(n).expect("read movie");
+            let pss = demux_pss(&d);
+            let fr_track = pss.tracks.len() >= 4 && decode_audio(&pss, 1).is_some();
+            drop(d);
+            let (f2, p) = (fs.clone(), n.clone());
+            let mut m = MpegPlay::new(1.0, &iso_path(n).replace('/', "\\"), 0, 0, false, move || f2.read(&p).ok());
+            m.blocking = true;
+            let (mut lit, mut dims, mut odd) = (0u32, (0u32, 0u32), 0u32);
+            let mut guard = 0;
+            while !m.done && guard < 40000 {
+                guard += 1;
+                m.Update(if m.started { 1.0 / m.fps } else { 0.0 }, 0);
+                if let Some(f) = m.take_new_frame() {
+                    if f.width == 0 || f.height == 0 || f.rgba.len() != (f.width * f.height * 4) as usize {
+                        odd += 1;
+                    }
+                    dims = (f.width, f.height);
+                    // a picture counts as lit when any sampled pixel is clearly above black
+                    if f.rgba.chunks_exact(4).step_by(97).any(|p| p[0].max(p[1]).max(p[2]) > 40) {
+                        lit += 1;
+                    }
+                }
+            }
+            let ok = m.done && m.frame_count >= 2 && odd == 0 && lit > 0 && m.audio_secs > 0.0;
+            eprintln!(
+                "movie {n}: {} pictures {}x{} @ {:.2} fps ({:.2} s video), {:.2} s audio, lit {lit}, fr track {fr_track}, odd {odd} -> {}",
+                m.frame_count, dims.0, dims.1, m.fps, m.frame_count as f32 / m.fps.max(1.0), m.audio_secs, if ok { "OK" } else { "FAIL" }
+            );
+            if !ok {
+                bad.push(n.clone());
+            }
+        }
+        eprintln!("movies: {} on the disc, {} failed", names.len(), bad.len());
+        assert!(bad.is_empty(), "movies that did not decode cleanly: {bad:?}");
+    }
+}
