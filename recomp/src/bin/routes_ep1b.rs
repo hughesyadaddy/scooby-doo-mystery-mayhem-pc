@@ -41,6 +41,10 @@ pub const L03A_ROUTE: &str = "551.7,0.07,X;!442,-6;!442,-16;!425,-17.5;417.8,-17
 /// P20 R172 (GAME_EMCHILD on in game.exe): `5,2.5,A` before the third west G: wait until ghost 0x2a000005 (flies ~4 m
 /// up, wanders between -67.5,-6.1 and -50..-55,-12.5) idles (state 0xf), walk under it (< 2.5 m), then G. Without it the
 /// G opened the book at 5 m (ghost at -60,-5.4 out of the scan range) -> flee -> leader stuck on the -55.6,-6.4 step.
+/// G1 (Wave 1, US disc, main 12113d1, game.exe GAME_EMCHILD/ANIMSND defaults): from the real L03A carry the 0x2a000008
+/// capture ends at 483.5,0.95 (wp 3, f824) and the leader walks straight on to the rotating doors (479,0.9 f947): the old
+/// post-capture back-and-forth at x 483.8 does not reproduce; wisps 0xdf/0xd8/0xde/0xd9 (power 58.5 -> 180) and exit
+/// door 0x43 -> LoadLevel EP1\L04 (f10141), zero FAKE waypoints (ep1_chain segments, tests/all/ep1_chain.rs)
 pub const L03B_ROUTE: &str = "380,0;379.75,9;379.75,11.85,X;484,-4,G;479,0.9;479,0.9,P;474,0.3;474,0.3,P;473,1.5,D;469.5,1.5,D;469,0.5,D;468.7,-2.3,X;233,10.4;228,10,D;228,7,D;232,3.9;234.25,3.25,X;300.8,2.43;301.75,1.8;306.1,-2.8;307.4,-2.6;297.5,0.4;296.3,0.4,X;206,3.2;217,6,G;220,2,G;206,3.2;204,3.17,X;135,0,G;116,-0.5;114.09,-0.47,X;-60,0;-64,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;-65,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;-59.5,0.5,G;-50,12,G;-64,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;-65,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;-64,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;-65,0.1;-65.8,0.9;-66.6,0.1;-65.8,-0.7;5,2.5,A;-59.5,-10,G;-75,0;-77.8,0,X";
 /// WP-P20 R6: EP1/L04 (from L03B door 0x43, start 553.4,0): Scooby starts ALONE (inv_control Start_WithoutShaggy
 /// -> 0x7b 0x22 -> TEAMMODE_ALONE, GB0+0x34 |= 1), so rotating doors refuse the push (their collide/X need
@@ -62,6 +66,8 @@ pub const L03B_ROUTE: &str = "380,0;379.75,9;379.75,11.85,X;484,-4,G;479,0.9;479
 // P35 R6: clip-only detour before the 3rd F: under GAME_LOGICCLIP=1 the fakeghost 0x2a000033 flees to its spot
 // ~585.8,0.9 (>10 m from the 583,-24.5 farm anchor, the F never chases; power stuck at 112.5 < 130). Walk north along
 // x 584.5 to -2 so the farm starts next to it (clip L04 from the L03B carry -> LOADER/STATUS f~17360).
+/// G1 (Wave 1): verified from the real L03B carry: five captures -> LoadLevel LOADER (movie EP01E, L04 f~13500) -> STATUS
+/// -> SPLASH -> LOADER -> LOADER -> EP2/L01A, zero FAKE waypoints
 pub const L04_ROUTE: &str = "554,-15,D;554,-25,D;570,-25,D;571.7,-24,D;571.7,-1,D;577,-0.5,D;577,-7.5,D;578,-8.5,D;582.5,-8.5,D;582.5,-2,D;584.5,-0.5,D;584.5,-14,D;583,-14,D;583,-24,D;593.5,-24,D;583,-24.5;51,130,F;580,-24.5,G;51,130,F;590,-5,G;583,-24.5,D;!583,-14,D;!584.5,-14,D;!584.5,-8,D;!584.5,-2,D;51,130,F;595,-5,G;583,-20,D;583,-20,B;583,-14,D;584.5,-14,D;584.5,-8,D;51,130,F;583,-14,D;580,-18,D;51,130,F;578,-13,G;51,130,F;560,-17,G;51,130,F;560,-17,G;560,-17,W";
 
 /// not a real binary: cargo auto-discovers every src/bin/*.rs as a bin target
