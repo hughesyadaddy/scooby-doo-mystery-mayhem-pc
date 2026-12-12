@@ -125,6 +125,34 @@ fn redirect_std(log: &Path) {
     std::mem::forget(f);
 }
 
+/// Quest 3 (Adreno 740) GPU hang: Bevy's default GPU preprocessing builds the indirect draw parameters in a compute
+/// pass and draws with `multi_draw_indexed_indirect_count`; on this driver that path hangs the GPU (kgsl "possible gpu
+/// syncpoint deadlock" + a 5 s fault/recovery per frame, VrApi FPS=3/72) as soon as a 3D scene is drawn (the INTRO
+/// title menu; the LOADER movies are 2D and ran fine). Every camera draws directly instead (`NoIndirectDrawing`, the
+/// same fix bevy_mod_openxr's Android example uses: bevyengine/bevy#26928, awtterpip/bevy_oxr b339776).
+/// `SCOOBY_QUEST_INDIRECT=1` (quest.env) turns indirect drawing back on for testing.
+pub(crate) struct QuestRenderPlugin;
+
+impl bevy::app::Plugin for QuestRenderPlugin {
+    fn build(&self, app: &mut bevy::app::App) {
+        if std::env::var("SCOOBY_QUEST_INDIRECT").is_ok_and(|v| v == "1") {
+            eprintln!("quest: indirect drawing ON (SCOOBY_QUEST_INDIRECT=1)");
+            return;
+        }
+        eprintln!("quest: indirect drawing off on every camera (Adreno 740 GPU hang)");
+        app.add_systems(bevy::app::PostUpdate, no_indirect_drawing);
+    }
+}
+
+fn no_indirect_drawing(
+    mut commands: bevy::ecs::system::Commands,
+    cams: bevy::ecs::system::Query<bevy::ecs::entity::Entity, (bevy::ecs::query::With<bevy::camera::Camera>, bevy::ecs::query::Without<bevy::render::view::NoIndirectDrawing>)>,
+) {
+    for e in &cams {
+        commands.entity(e).insert(bevy::render::view::NoIndirectDrawing);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2737,6 +2737,8 @@ fn game_main() {
     scooby_recomp::engine::gfx::bevy_adapter::set_display_space(std::env::var_os("GAME_LINEAR_BLEND").is_none());
     // P40 R3 (B#9): GS subtract 0xa1 as a real ReverseSubtract blend (GAME_SUBBLEND_HW=0: old Multiply approximation)
     scooby_recomp::engine::gfx::bevy_adapter::set_sub_blend_hw(!std::env::var("GAME_SUBBLEND_HW").is_ok_and(|v| v == "0"));
+    #[cfg(target_os = "android")]
+    app.add_plugins(game_android::QuestRenderPlugin);
     app.add_plugins(game_fx::GameFxPlugin).add_plugins(game_settings::PcSettingsPlugin);
     #[cfg(feature = "solari")]
     if scooby_recomp::engine::gfx::rtgi::requested() {
