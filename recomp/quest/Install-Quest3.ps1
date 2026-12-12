@@ -1,4 +1,4 @@
-<#
+﻿<#
 Puts Scooby-Doo! Mystery Mayhem VR on a Quest 3 over adb (USB cable or wireless adb) as a standalone game.
 Like Night of 100 Frights Q3, no disc image goes to the headset: the disc is extracted ONCE on this PC into loose
 game files (levels, models, textures, voices, music, movies) and those are copied into the app's own folder
@@ -77,8 +77,15 @@ if (-not $SkipData) {
     } else {
         "Copying the game files to the headset ($stamp, a few minutes over USB)..."
         & $adb -s $s shell rm -rf "$dir/data"
-        & $adb -s $s push "$DataCache" "$dir/"
+        # adbd can't create folders inside Android/data on Quest (secure_mkdirs: Operation not permitted),
+        # so stage the files in /sdcard/Download first and move them in with the shell user.
+        $stage = '/sdcard/Download/mmvr-stage'
+        & $adb -s $s shell rm -rf "$stage"
+        & $adb -s $s shell mkdir -p "$stage"
+        & $adb -s $s push "$DataCache" "$stage/"
         if ($LASTEXITCODE -ne 0) { throw "adb push failed" }
+        & $adb -s $s shell "mv '$stage/data' '$dir/data' && rm -rf '$stage'"
+        if ($LASTEXITCODE -ne 0) { throw "moving the game files into place failed" }
         & $adb -s $s shell "echo '$stamp' > '$dir/data/.mmvr-data'"
         "Game files copied."
     }
