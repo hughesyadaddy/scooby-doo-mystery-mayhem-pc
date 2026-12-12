@@ -108,6 +108,28 @@ pub struct ComfortSettings {
     pub headset_on_grace_s: f32,
     /// press START once when the headset comes off in gameplay (the game's own pause menu)
     pub open_pause_menu: bool,
+    /// Night of 100 Frights follow rig (`pc_vr_rig_camera` / `update_mode` in its pc/src/vr.cpp): in gameplay the view
+    /// sits on a level boom behind the character and orbits HIM (right stick X turns, Y zooms), never the PS2 camera;
+    /// title, cutscenes, movies and loading go to the theater screen. false = the old head look on the game camera.
+    pub follow_rig: bool,
+    /// boom length (m): N100F rig_distance 3.5 units at 1.45 units/m
+    pub rig_distance_m: f32,
+    /// eye height above the character's feet (m) at [`Self::rig_distance_m`]; scales with the zoom (same look-down angle)
+    pub rig_height_m: f32,
+    pub rig_min_height_m: f32,
+    /// the character moves this far before the rig follows (m), then at a constant speed (m/s)
+    pub rig_deadzone_m: f32,
+    pub rig_follow_speed_mps: f32,
+    /// farther than this the rig is cut (fade) to the character: warps, doors, respawns (m)
+    pub rig_max_lag_m: f32,
+    /// right stick Y zoom range (m) and speed (m/s)
+    pub zoom_min_m: f32,
+    pub zoom_max_m: f32,
+    pub zoom_speed_mps: f32,
+    /// right stick deadzone for the orbit / zoom shaping
+    pub stick_deadzone: f32,
+    /// black fade of a cut (mode change world <-> theater, warp), seconds
+    pub fade_s: f32,
 }
 
 impl Default for ComfortSettings {
@@ -142,6 +164,19 @@ impl Default for ComfortSettings {
             headset_off_debounce_s: 0.25,
             headset_on_grace_s: 0.5,
             open_pause_menu: true,
+            // N100F load_cfg() defaults (units at its 1.45 units/m converted to metres; this port's world is 1 unit/m)
+            follow_rig: true,
+            rig_distance_m: 3.5 / 1.45,
+            rig_height_m: 1.8 / 1.45,
+            rig_min_height_m: 0.9 / 1.45,
+            rig_deadzone_m: 1.0 / 1.45,
+            rig_follow_speed_mps: 7.0 / 1.45,
+            rig_max_lag_m: 8.0 / 1.45,
+            zoom_min_m: 1.0,
+            zoom_max_m: 6.0,
+            zoom_speed_mps: 2.0,
+            stick_deadzone: 0.2,
+            fade_s: 0.2,
         }
     }
 }
@@ -161,11 +196,15 @@ pub struct ComfortInput {
     pub scene: SceneKind,
     /// stick-driven motion 0..1 (left stick magnitude) for the vignette
     pub move_amount: f32,
+    /// the character the follow rig orbits (world, feet), None = no player (title, loading)
+    pub player: Option<Vec3>,
+    /// right stick Y (-1..1, + = pushed forward): follow rig zoom (push = closer)
+    pub zoom_axis: f32,
 }
 
 impl Default for ComfortInput {
     fn default() -> Self {
-        ComfortInput { dt: 1.0 / 90.0, cam_pos: Vec3::ZERO, cam_rot: Quat::IDENTITY, hmd: None, turn_axis: 0.0, recenter: false, scene: SceneKind::Gameplay, move_amount: 0.0 }
+        ComfortInput { dt: 1.0 / 90.0, cam_pos: Vec3::ZERO, cam_rot: Quat::IDENTITY, hmd: None, turn_axis: 0.0, recenter: false, scene: SceneKind::Gameplay, move_amount: 0.0, player: None, zoom_axis: 0.0 }
     }
 }
 
@@ -186,11 +225,17 @@ pub struct ComfortOutput {
     pub recentered: bool,
     /// the Touch right stick X drives the turn: keep it from the game camera
     pub consume_turn: bool,
+    /// N100F theater: the game's own picture on the room screen (title, cutscenes, movies, loading), no 3D world
+    pub theater: bool,
+    /// the follow rig owns the view (gameplay / pause on the boom): culling from the head, left stick head-relative
+    pub follow: bool,
+    /// yaw (+ = left) the left stick is relative to: the head's (N100F move_ref = head)
+    pub move_yaw: f32,
 }
 
 impl Default for ComfortOutput {
     fn default() -> Self {
-        ComfortOutput { base_pos: Vec3::ZERO, base_rot: Quat::IDENTITY, eye_pos: Vec3::ZERO, eye_rot: Quat::IDENTITY, vignette: 0.0, turn_delta: 0.0, blink: None, cut: false, recentered: false, consume_turn: false }
+        ComfortOutput { base_pos: Vec3::ZERO, base_rot: Quat::IDENTITY, eye_pos: Vec3::ZERO, eye_rot: Quat::IDENTITY, vignette: 0.0, turn_delta: 0.0, blink: None, cut: false, recentered: false, consume_turn: false, theater: false, follow: false, move_yaw: 0.0 }
     }
 }
 
@@ -239,12 +284,52 @@ pub struct ComfortRig {
     smooth_pos: Vec3,
     smooth_yaw: f32,
     prev_scene: Option<SceneKind>,
+    /// N100F follow rig: boom yaw (+ = left; None = take the game camera's at the next gameplay frame), focus point
+    /// (lags the character), following flag, boom length (units, <= 0 = not set), mode drawn last frame, last base
+    pub rig_yaw: Option<f32>,
+    pub focus: Option<Vec3>,
+    following: bool,
+    pub zoom: f32,
+    pub theater: bool,
+    last_base: Option<(Vec3, Quat)>,
+    pub cuts: u32,
 }
 
 impl Default for ComfortRig {
     fn default() -> Self {
-        ComfortRig { turn_yaw: 0.0, snap_count: 0, vignette: 0.0, snap_armed: true, recenter_yaw: 0.0, recenter_pos: Vec3::ZERO, has_recentered: false, prev: None, smooth_pos: Vec3::ZERO, smooth_yaw: 0.0, prev_scene: None }
+        ComfortRig {
+            turn_yaw: 0.0,
+            snap_count: 0,
+            vignette: 0.0,
+            snap_armed: true,
+            recenter_yaw: 0.0,
+            recenter_pos: Vec3::ZERO,
+            has_recentered: false,
+            prev: None,
+            smooth_pos: Vec3::ZERO,
+            smooth_yaw: 0.0,
+            prev_scene: None,
+            rig_yaw: None,
+            focus: None,
+            following: false,
+            zoom: -1.0,
+            theater: true,
+            last_base: None,
+            cuts: 0,
+        }
     }
+}
+
+/// N100F `pc_vr_pad` stick shaping: deadzone, then k * (0.35 + 0.65 k) (fine control near the centre, full speed at
+/// full tilt), sign kept.
+pub fn shape_stick(v: f32, dead: f32) -> f32 {
+    let a = v.abs();
+    if a <= dead {
+        return 0.0;
+    }
+    let k = ((a - dead) / (1.0 - dead).max(1e-3)).clamp(0.0, 1.0);
+    let k = k * (0.35 + 0.65 * k);
+    if v < 0.0 { -k } else { k }
 }
 
 impl ComfortRig {
@@ -265,6 +350,60 @@ impl ComfortRig {
     pub fn head_local(&self, hmd_pos: Vec3, hmd_rot: Quat) -> (Vec3, Quat) {
         let inv = Quat::from_rotation_y(-self.recenter_yaw);
         (inv * (hmd_pos - self.recenter_pos), (inv * hmd_rot).normalize())
+    }
+
+    /// N100F `pc_vr_rig_camera`: the focus lags the character (deadzone, then a constant speed; a jump past max lag is
+    /// a cut), the boom hangs behind the focus along the rig yaw at the zoom distance and a height that keeps the same
+    /// look-down angle, level (no pitch / roll ever). Returns the rig base (position, yaw-only rotation).
+    fn follow_rig(&mut self, s: &ComfortSettings, inp: &ComfortInput, scene: SceneKind, dt: f32, add_blink: &mut impl FnMut(f32), out: &mut ComfortOutput) -> (Vec3, Quat) {
+        let ws = s.units_per_meter.max(1e-3);
+        let target = inp.player.unwrap_or(inp.cam_pos);
+        // start facing where the game's camera faced (level)
+        let yaw = *self.rig_yaw.get_or_insert_with(|| yaw_of(inp.cam_rot));
+        let focus = *self.focus.get_or_insert(target);
+        let d = target - focus;
+        let len = d.length();
+        let mut focus = focus;
+        if len > s.rig_max_lag_m * ws {
+            // a warp, a door, a respawn: cut there under a fade (never a glide)
+            focus = target;
+            self.following = false;
+            add_blink(s.fade_s);
+            self.cuts += 1;
+            out.cut = true;
+        } else if scene == SceneKind::Gameplay {
+            let dz = s.rig_deadzone_m * ws;
+            if len > dz {
+                self.following = true;
+            }
+            if self.following {
+                let mut step = s.rig_follow_speed_mps * ws * dt;
+                let stop_at = dz * 0.25;
+                if len - step <= stop_at {
+                    step = (len - stop_at).max(0.0);
+                    self.following = false;
+                }
+                if len > 1e-6 {
+                    focus += d / len * step;
+                }
+            }
+        }
+        self.focus = Some(focus);
+        let (lo, hi) = (s.zoom_min_m * ws, s.zoom_max_m.max(s.zoom_min_m) * ws);
+        if self.zoom <= 0.0 {
+            self.zoom = (s.rig_distance_m * ws).clamp(lo, hi);
+        }
+        if scene == SceneKind::Gameplay {
+            let ry = shape_stick(inp.zoom_axis, s.stick_deadzone);
+            if ry != 0.0 {
+                self.zoom = (self.zoom - ry * s.zoom_speed_mps * ws * dt).clamp(lo, hi); // push = closer
+            }
+        }
+        let dist = self.zoom;
+        let rig_h = (s.rig_height_m * ws * dist / (s.rig_distance_m * ws).max(0.1)).max(s.rig_min_height_m * ws);
+        let fwd = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        let pos = Vec3::new(focus.x - fwd.x * dist, focus.y + rig_h, focus.z - fwd.z * dist);
+        (pos, Quat::from_rotation_y(yaw))
     }
 
     pub fn update(&mut self, s: &ComfortSettings, inp: &ComfortInput) -> ComfortOutput {
@@ -289,8 +428,23 @@ impl ComfortRig {
         }
         if inp.recenter && s.recenter_resets_turn {
             self.turn_yaw = 0.0;
+            // follow rig: the boom swings back behind the character along the game camera's heading
+            self.rig_yaw = None;
             out.recentered = true;
         }
+        // N100F update_mode(): the world (rig) in play and under the pause menu, the theater for the rest; a change is a
+        // cut under a fade
+        let follow = s.follow_rig && matches!(scene, SceneKind::Gameplay | SceneKind::Menu) && inp.player.is_some_and(|p| p.is_finite());
+        let theater = s.follow_rig && !follow;
+        if theater != self.theater {
+            if s.follow_rig && self.prev.is_some() {
+                add_blink(s.fade_s);
+                self.cuts += 1;
+            }
+            self.theater = theater;
+        }
+        out.theater = theater;
+        out.follow = follow;
 
         // turn (gameplay only; elsewhere the stick must come back to centre before the next snap)
         let a = inp.turn_axis.clamp(-1.0, 1.0);
@@ -311,6 +465,8 @@ impl ComfortRig {
                 TurnMode::Smooth => {
                     if a.abs() > s.smooth_deadzone {
                         let k = ((a.abs() - s.smooth_deadzone) / (1.0 - s.smooth_deadzone)).min(1.0);
+                        // N100F: k * (0.35 + 0.65 k) on the orbit stick
+                        let k = if s.follow_rig { k * (0.35 + 0.65 * k) } else { k };
                         turn_rate_deg = s.smooth_degrees_per_s * k;
                         delta = -a.signum() * turn_rate_deg.to_radians() * dt;
                     }
@@ -323,7 +479,14 @@ impl ComfortRig {
         } else {
             self.snap_armed = false;
         }
-        self.turn_yaw = wrap_angle(self.turn_yaw + delta);
+        if s.follow_rig {
+            // the right stick orbits the boom around the character (N100F s_rigYaw), it never turns the PS2 camera
+            if let Some(y) = self.rig_yaw.as_mut() {
+                *y = wrap_angle(*y + delta);
+            }
+        } else {
+            self.turn_yaw = wrap_angle(self.turn_yaw + delta);
+        }
         out.turn_delta = delta;
 
         // game camera: cut detection + cutscene stabilisation
@@ -360,7 +523,19 @@ impl ComfortRig {
 
         // compose
         let yaw_q = Quat::from_rotation_y(base_yaw + self.turn_yaw);
-        let base_rot = if s.follow_game_pitch && scene == SceneKind::Gameplay { yaw_q * Quat::from_rotation_x(pitch_of(inp.cam_rot)) } else { yaw_q };
+        let mut base_rot = if s.follow_game_pitch && scene == SceneKind::Gameplay { yaw_q * Quat::from_rotation_x(pitch_of(inp.cam_rot)) } else { yaw_q };
+        if follow {
+            out.cut = false; // the PS2 camera's own jumps do not matter on the boom
+            (base_pos, base_rot) = self.follow_rig(s, inp, scene, dt, &mut add_blink, &mut out);
+        } else if theater {
+            // the world is not drawn: keep the tracking space where it was (the theater screen hangs in it)
+            if let Some((p, r)) = self.last_base {
+                (base_pos, base_rot) = (p, r);
+            }
+        }
+        if s.follow_rig {
+            self.last_base = Some((base_pos, base_rot));
+        }
         let (head_pos, head_rot) = match inp.hmd {
             Some((hp, hq)) => {
                 let (p, q) = self.head_local(hp, hq);
@@ -372,6 +547,7 @@ impl ComfortRig {
         out.base_rot = base_rot;
         out.eye_rot = (base_rot * head_rot).normalize();
         out.eye_pos = base_pos + base_rot * head_pos;
+        out.move_yaw = yaw_of(out.eye_rot);
 
         // vignette
         if !s.vignette || scene.is_menu() {
@@ -490,6 +666,8 @@ pub struct ComfortCameraIn {
     pub cam_rot: Quat,
     pub hmd: Option<(Vec3, Quat)>,
     pub move_amount: f32,
+    /// the character the follow rig orbits (None outside a playable level)
+    pub player: Option<Vec3>,
 }
 
 #[derive(Resource, Clone, Debug, Default)]
@@ -540,6 +718,7 @@ pub fn headset_pause_system(time: Res<Time>, settings: Res<ComfortSettings>, sce
     pause.0 = o;
     ctx.menu = scene.scene.is_menu();
     ctx.consume_turn = scene.scene == SceneKind::Gameplay && settings.turn_mode != TurnMode::Off;
+    ctx.rig_stick = scene.scene == SceneKind::Gameplay && settings.follow_rig;
     ctx.headset_on = o.headset_on;
     ctx.block = o.block_input;
 }
@@ -577,7 +756,7 @@ pub fn comfort_rig_system(
         recenter |= apply_menu_event(&mut settings, e);
     }
     let scene = if menu_open.0 { SceneKind::Menu } else { scene.scene };
-    let inp = ComfortInput { dt: time.delta_secs(), cam_pos: cam.cam_pos, cam_rot: cam.cam_rot, hmd: cam.hmd, turn_axis: if pause.0.paused { 0.0 } else { input.0.turn_axis }, recenter, scene, move_amount: cam.move_amount };
+    let inp = ComfortInput { dt: time.delta_secs(), cam_pos: cam.cam_pos, cam_rot: cam.cam_rot, hmd: cam.hmd, turn_axis: if pause.0.paused { 0.0 } else { input.0.turn_axis }, recenter, scene, move_amount: cam.move_amount, player: cam.player, zoom_axis: if pause.0.paused { 0.0 } else { input.0.zoom_axis } };
     view.0 = rig.0.update(&settings, &inp);
     if pause.0.press_start {
         vr_pad.0.buttons |= pad::START; // START has no pressure slot
@@ -605,6 +784,117 @@ mod tests {
         (a - b).abs() <= eps
     }
 
+    /// the old head look on the game camera (these tests predate the N100F follow rig)
+    fn legacy() -> ComfortSettings {
+        ComfortSettings { follow_rig: false, ..ComfortSettings::default() }
+    }
+
+    #[test]
+    fn follow_rig_matches_n100f_boom() {
+        // N100F pc_vr_rig_camera: level boom behind the character along the game camera's start heading, 3.5/1.45 m
+        // back and 1.8/1.45 m up; the PS2 camera swinging afterwards does not move the view
+        let s = ComfortSettings::default();
+        let mut rig = ComfortRig::default();
+        let player = Vec3::new(10.0, 1.0, -4.0);
+        let cam_rot = Quat::from_rotation_y(90f32.to_radians()) * Quat::from_rotation_x(-0.4);
+        let o = rig.update(&s, &ComfortInput { player: Some(player), cam_rot, hmd: Some((Vec3::ZERO, Quat::IDENTITY)), ..Default::default() });
+        assert!(o.follow && !o.theater);
+        assert!(near(yaw_deg(o.base_rot), 90.0, 1e-3));
+        assert!(near(pitch_of(o.base_rot), 0.0, 1e-5), "level");
+        let fwd = Quat::from_rotation_y(90f32.to_radians()) * Vec3::NEG_Z;
+        let want = player - fwd * (3.5 / 1.45) + Vec3::Y * (1.8 / 1.45);
+        assert!(o.base_pos.distance(want) < 1e-4, "{:?} vs {want:?}", o.base_pos);
+        // the game camera swings and auto-rotates: the boom stays
+        let o2 = rig.update(&s, &ComfortInput { player: Some(player), cam_rot: Quat::from_rotation_y(2.5), cam_pos: Vec3::splat(40.0), hmd: Some((Vec3::ZERO, Quat::IDENTITY)), ..Default::default() });
+        assert!(o2.base_pos.distance(want) < 1e-4 && near(yaw_deg(o2.base_rot), 90.0, 1e-3));
+        assert!(o2.blink.is_none() && !o2.cut);
+    }
+
+    #[test]
+    fn follow_rig_deadzone_constant_speed_and_lag_cut() {
+        let s = ComfortSettings::default();
+        let mut rig = ComfortRig::default();
+        let inp = |p: Vec3| ComfortInput { player: Some(p), ..Default::default() };
+        rig.update(&s, &inp(Vec3::ZERO));
+        // inside the deadzone: no follow
+        rig.update(&s, &inp(Vec3::new(0.5, 0.0, 0.0)));
+        assert_eq!(rig.focus, Some(Vec3::ZERO));
+        // past it: constant speed (7/1.45 m/s), until within a quarter of the deadzone
+        let p = Vec3::new(3.0, 0.0, 0.0);
+        rig.update(&s, &inp(p));
+        assert!(near(rig.focus.unwrap().x, s.rig_follow_speed_mps * DT, 1e-4));
+        for _ in 0..200 {
+            rig.update(&s, &inp(p));
+        }
+        assert!(near(p.x - rig.focus.unwrap().x, s.rig_deadzone_m * 0.25, 1e-3));
+        // a warp beyond max lag: a cut under a fade, no glide
+        let o = rig.update(&s, &inp(Vec3::new(50.0, 0.0, 0.0)));
+        assert!(o.cut && o.blink == Some(s.fade_s));
+        assert_eq!(rig.focus, Some(Vec3::new(50.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn follow_rig_stick_orbits_and_zooms() {
+        let s = ComfortSettings { turn_mode: TurnMode::Smooth, ..ComfortSettings::default() };
+        let mut rig = ComfortRig::default();
+        let player = Vec3::new(0.0, 0.0, 0.0);
+        rig.update(&s, &ComfortInput { player: Some(player), ..Default::default() });
+        // right stick right: clockwise orbit (yaw goes negative) at 90 deg/s full tilt, still pivoting on the character
+        let mut o = ComfortOutput::default();
+        for _ in 0..90 {
+            o = rig.update(&s, &ComfortInput { player: Some(player), turn_axis: 1.0, ..Default::default() });
+        }
+        assert!(near(yaw_deg(o.base_rot), -90.0, 1.5), "{}", yaw_deg(o.base_rot));
+        let flat = Vec3::new(o.base_pos.x, 0.0, o.base_pos.z);
+        assert!(near(flat.length(), 3.5 / 1.45, 1e-3), "orbit radius");
+        assert!(o.consume_turn);
+        // push forward: closer, clamped at 1 m; the height keeps the look-down angle (floor 0.9/1.45 m)
+        for _ in 0..400 {
+            o = rig.update(&s, &ComfortInput { player: Some(player), zoom_axis: 1.0, ..Default::default() });
+        }
+        assert!(near(rig.zoom, 1.0, 1e-4));
+        assert!(near(o.base_pos.y, 0.9 / 1.45, 1e-4));
+        for _ in 0..400 {
+            rig.update(&s, &ComfortInput { player: Some(player), zoom_axis: -1.0, ..Default::default() });
+        }
+        assert!(near(rig.zoom, 6.0, 1e-4));
+        // shaping: half tilt past the deadzone is slower than linear
+        assert!(shape_stick(0.6, 0.2) < 0.5 && shape_stick(-1.0, 0.2) == -1.0 && shape_stick(0.1, 0.2) == 0.0);
+    }
+
+    #[test]
+    fn theater_for_cutscenes_title_and_loading_with_fades() {
+        let s = ComfortSettings::default();
+        let mut rig = ComfortRig::default();
+        let player = Some(Vec3::new(1.0, 0.0, 1.0));
+        let o = rig.update(&s, &ComfortInput { player, ..Default::default() });
+        assert!(!o.theater && o.blink.is_none());
+        let base = o.base_pos;
+        for scene in [SceneKind::Cutscene, SceneKind::Title, SceneKind::Loading] {
+            let o = rig.update(&s, &ComfortInput { player, scene, cam_pos: Vec3::splat(30.0), cam_rot: Quat::from_rotation_y(1.0), ..Default::default() });
+            assert!(o.theater && !o.follow, "{scene:?}");
+            assert!(o.base_pos.distance(base) < 1e-5, "the tracking space holds still in the theater");
+        }
+        // back to play: one fade; the pause menu keeps the world
+        let o = rig.update(&s, &ComfortInput { player, ..Default::default() });
+        assert!(!o.theater && o.blink == Some(s.fade_s));
+        let o = rig.update(&s, &ComfortInput { player, scene: SceneKind::Menu, ..Default::default() });
+        assert!(!o.theater && o.blink.is_none());
+        // no player (front end) = theater
+        let o = rig.update(&s, &ComfortInput { player: None, ..Default::default() });
+        assert!(o.theater);
+    }
+
+    #[test]
+    fn move_yaw_follows_the_head() {
+        let s = ComfortSettings::default();
+        let mut rig = ComfortRig::default();
+        let player = Some(Vec3::ZERO);
+        rig.update(&s, &ComfortInput { player, hmd: Some((Vec3::ZERO, Quat::IDENTITY)), ..Default::default() });
+        let o = rig.update(&s, &ComfortInput { player, hmd: Some((Vec3::ZERO, Quat::from_rotation_y(0.7))), ..Default::default() });
+        assert!(near(o.move_yaw, 0.7, 1e-4));
+    }
+
     #[test]
     fn angle_helpers() {
         assert!(near(yaw_deg(Quat::from_rotation_y(0.5)), 0.5f32.to_degrees(), 1e-3));
@@ -614,7 +904,7 @@ mod tests {
 
     #[test]
     fn head_look_composes_on_the_game_camera() {
-        let s = ComfortSettings::default();
+        let s = legacy();
         let mut rig = ComfortRig::default();
         let cam_pos = Vec3::new(10.0, 2.0, 5.0);
         let cam_rot = Quat::from_rotation_y(90f32.to_radians()) * Quat::from_rotation_x(-20f32.to_radians());
@@ -639,7 +929,7 @@ mod tests {
 
     #[test]
     fn recenter_resets_yaw_position_and_turn() {
-        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..ComfortSettings::default() };
+        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..legacy() };
         let mut rig = ComfortRig::default();
         let base = ComfortInput { hmd: Some((Vec3::new(0.0, 1.2, 0.0), Quat::IDENTITY)), ..Default::default() };
         rig.update(&s, &base);
@@ -657,7 +947,7 @@ mod tests {
 
     #[test]
     fn snap_turn_is_one_45_per_flick() {
-        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..ComfortSettings::default() };
+        let s = ComfortSettings { turn_mode: TurnMode::Snap, snap_degrees: 45.0, ..legacy() };
         let mut rig = ComfortRig::default();
         let mut snaps = 0;
         // hold full right for 1 s: exactly one snap
@@ -690,7 +980,7 @@ mod tests {
 
     #[test]
     fn smooth_turn_90_deg_per_s() {
-        let s = ComfortSettings { turn_mode: TurnMode::Smooth, ..Default::default() };
+        let s = ComfortSettings { turn_mode: TurnMode::Smooth, ..legacy() };
         let mut rig = ComfortRig::default();
         for _ in 0..90 {
             let o = rig.update(&s, &ComfortInput { turn_axis: 1.0, ..Default::default() });
@@ -711,7 +1001,7 @@ mod tests {
 
     #[test]
     fn vignette_ramps_with_motion_and_clears_in_menus() {
-        let s = ComfortSettings { turn_mode: TurnMode::Smooth, vignette: true, ..Default::default() };
+        let s = ComfortSettings { turn_mode: TurnMode::Smooth, vignette: true, ..legacy() };
         let mut rig = ComfortRig::default();
         let mut v = vec![];
         for _ in 0..45 {
@@ -744,7 +1034,7 @@ mod tests {
 
     #[test]
     fn cutscene_comfort_levels_smooths_and_blinks_on_cuts() {
-        let s = ComfortSettings::default();
+        let s = legacy();
         let mut rig = ComfortRig::default();
         let hmd = Some((Vec3::new(0.0, 1.2, 0.0), Quat::IDENTITY));
         rig.update(&s, &ComfortInput { hmd, cam_pos: Vec3::new(0.0, 1.0, 3.0), cam_rot: Quat::from_rotation_y(0.2), ..Default::default() });
@@ -782,7 +1072,7 @@ mod tests {
 
     #[test]
     fn headset_off_pauses_and_resumes_cleanly() {
-        let s = ComfortSettings::default();
+        let s = legacy();
         let script = MockScript::parse(VRC_SCRIPT).unwrap();
         let mut hp = HeadsetPause::default();
         let (mut start_frames, mut first_pause, mut first_resume) = (0, None, None);
@@ -818,7 +1108,7 @@ mod tests {
 
     #[test]
     fn headset_blip_and_menu_rules() {
-        let s = ComfortSettings::default();
+        let s = legacy();
         let mut hp = HeadsetPause::default();
         let off = HeadsetSignal { session_state: Some(qvr::QVR_STATE_SYNCHRONIZED), user_present: None };
         let on = HeadsetSignal { session_state: Some(qvr::QVR_STATE_FOCUSED), user_present: None };
@@ -861,7 +1151,7 @@ mod tests {
     #[test]
     fn mock_script_head_drives_recenter() {
         // R3 hold in the script happens after the head turned 30 deg: recentring brings the view back to the camera
-        let s = ComfortSettings::default();
+        let s = legacy();
         let script = MockScript::parse(VRC_SCRIPT).unwrap();
         let mut rig = ComfortRig::default();
         let at = |t: f64| script.head_at(t).unwrap();
@@ -882,7 +1172,7 @@ mod tests {
         let mut t = qvr::qvr_touch_state::default();
         t.buttons = qvr::QVR_TOUCH_X | qvr::QVR_TOUCH_Y;
         app.insert_resource(super::super::input::VrTouchFeed { touch: Some(t) });
-        app.insert_resource(ComfortCameraIn { cam_pos: Vec3::new(1.0, 2.0, 3.0), cam_rot: Quat::IDENTITY, hmd: Some((Vec3::ZERO, Quat::IDENTITY)), move_amount: 0.0 });
+        app.insert_resource(ComfortCameraIn { cam_pos: Vec3::new(1.0, 2.0, 3.0), cam_rot: Quat::IDENTITY, hmd: Some((Vec3::ZERO, Quat::IDENTITY)), move_amount: 0.0, player: None });
         for _ in 0..3 {
             app.update();
         }
@@ -923,13 +1213,13 @@ mod tests {
 
     #[test]
     fn menu_events_map_to_settings() {
-        let mut s = ComfortSettings::default();
+        let mut s = legacy();
         assert!(!apply_menu_event(&mut s, &VrMenuEvent::Turn(MenuTurnMode::Smooth)));
         assert!(!apply_menu_event(&mut s, &VrMenuEvent::SnapAngle(90)));
         assert!(apply_menu_event(&mut s, &VrMenuEvent::Recenter));
         assert_eq!((s.turn_mode, s.snap_degrees), (TurnMode::Smooth, 90.0));
         // VR-A recentring the tracking space itself: the rig only resets the turn
-        let s2 = ComfortSettings { software_recenter: false, ..ComfortSettings::default() };
+        let s2 = ComfortSettings { software_recenter: false, ..legacy() };
         let mut rig = ComfortRig::default();
         let hq = Quat::from_rotation_y(0.5);
         let o = rig.update(&s2, &ComfortInput { hmd: Some((Vec3::ZERO, hq)), recenter: true, ..Default::default() });

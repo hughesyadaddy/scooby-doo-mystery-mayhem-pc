@@ -17,7 +17,7 @@
 use crate::*;
 use bevy::app::PluginGroupBuilder;
 use scooby_recomp::vr::comfort::{ComfortCameraIn, ComfortRigState, ComfortRigSystems, ComfortSettings, ComfortView, SceneKind, VrPause, VrSceneContext};
-use scooby_recomp::vr::hud_layer::{HUD_QUAD_RENDER_LAYER, HudHeadPose, HudLayerConfig, HudTarget, head_from_views};
+use scooby_recomp::vr::hud_layer::{HUD_QUAD_RENDER_LAYER, HudHeadPose, HudLayerConfig, HudTarget, VrTheater, head_from_views};
 use scooby_recomp::vr::input::{VrPad, merge_into, vr_input_system};
 use scooby_recomp::vr::menu::{VrMenuCam, VrMenuEvent, VrMenuOpen, VrMenuSettings, VrMenuVisual, vr_menu_system};
 use scooby_recomp::vr::openxr_backend::resources::OxrViews;
@@ -129,12 +129,33 @@ pub(crate) fn game_pad(base: PadState, vr: PadState, menu_open: bool, block: boo
     p
 }
 
-fn apply_vr_pad(mut game: ResMut<Game>, vr: Res<VrPad>, open: Res<VrMenuOpen>, pause: Res<VrPause>) {
+/// Pure (N100F move_ref = head): the game moves the character relative to ITS camera; the follow rig's view is the
+/// head, so the left stick is turned from head-relative to game-camera-relative (yaws + = left, Bevy axes).
+pub(crate) fn head_relative_stick(lx: u8, ly: u8, move_yaw: f32, cam_yaw: f32) -> (u8, u8) {
+    let r = (lx as f32 - 128.0) / 127.0;
+    let f = (128.0 - ly as f32) / 127.0;
+    if r.abs() < 1e-3 && f.abs() < 1e-3 {
+        return (lx, ly);
+    }
+    let world = Quat::from_rotation_y(move_yaw) * Vec3::new(r, 0.0, -f);
+    let local = Quat::from_rotation_y(-cam_yaw) * world;
+    let q = |v: f32| (v * 127.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+    (q(local.x), q(local.z))
+}
+
+fn apply_vr_pad(mut game: ResMut<Game>, vr: Res<VrPad>, open: Res<VrMenuOpen>, pause: Res<VrPause>, view: Res<ComfortView>, cam: Res<ComfortCameraIn>, scene: Res<VrSceneContext>) {
     FROZEN.store(pause.0.freeze, Ordering::Relaxed);
     if game.autoplay {
         return;
     }
-    let p = game_pad(game.pad, vr.0, open.0, pause.0.block_input, pause.0.press_start);
+    let mut p = game_pad(game.pad, vr.0, open.0, pause.0.block_input, pause.0.press_start);
+    if session::active() && view.0.follow && scene.scene == SceneKind::Gameplay && !open.0 {
+        // N100F pc_vr_rig_camera: movement follows the head; pc_vr_pad: the game's C-stick is the rig's (orbit/zoom)
+        let cam_yaw = scooby_recomp::vr::comfort::yaw_of(cam.cam_rot);
+        (p.lx, p.ly) = head_relative_stick(p.lx, p.ly, view.0.move_yaw, cam_yaw);
+        p.rx = 128;
+        p.ry = 128;
+    }
     if game.pad != p {
         game.pad = p;
     }
@@ -179,26 +200,47 @@ fn repair_menu_visual(mut commands: Commands, visual: Option<Res<VrMenuVisual>>,
 
 /// Game camera (this frame, after render_frame; interpolated between logic passes in VR) + latched head pose ->
 /// the comfort rig's input.
-fn camera_in(cam: Query<&Transform, With<GameCam>>, it: Res<VrInterp>, views: Option<Res<OxrViews>>, vr: Res<VrPad>, mut out: ResMut<ComfortCameraIn>) {
+fn camera_in(game: Res<Game>, cam: Query<&Transform, With<GameCam>>, it: Res<VrInterp>, views: Option<Res<OxrViews>>, vr: Res<VrPad>, mut out: ResMut<ComfortCameraIn>) {
     let Some(raw) = cam.iter().next() else { return };
+    // N100F pc_vr_rig_camera follows the player: the team leader (Scooby unless the level hands the lead over)
+    let player = (game.loaded && game.movie.is_none() && scooby_recomp::engine::input::host::episode_level(&game.level)).then(|| crate::game_route::pos_of(&game, crate::leader(&game))).flatten().map(Vec3::from_array).filter(|p| p.is_finite());
     let t = it.cam_now.as_ref().unwrap_or(raw);
     let hmd = views.as_deref().and_then(head_from_views).map(|h| (h.position, h.rotation));
     let stick = |v: u8| (v as f32 - 128.0) / 127.0;
     let move_amount = Vec2::new(stick(vr.0.lx), stick(vr.0.ly)).length().min(1.0);
-    *out = ComfortCameraIn { cam_pos: t.translation, cam_rot: t.rotation, hmd, move_amount };
+    *out = ComfortCameraIn { cam_pos: t.translation, cam_rot: t.rotation, hmd, move_amount, player };
 }
 
 /// Comfort rig output -> the eye rig (base x recenter).
-fn rig_pose(view: Res<ComfortView>, rig: Res<ComfortRigState>, settings: Res<ComfortSettings>, mut pose: ResMut<VrRigPose>) {
+fn rig_pose(
+    view: Res<ComfortView>,
+    rig: Res<ComfortRigState>,
+    settings: Res<ComfortSettings>,
+    mut pose: ResMut<VrRigPose>,
+    target: Option<Res<crate::game_cams::Target>>,
+    images: Res<Assets<Image>>,
+    mut theater: ResMut<VrTheater>,
+) {
     let (yaw, pos) = rig.0.recenter_pose();
+    // N100F theater: needs the flat picture (no target in audio-only runs: stay in the world)
+    let in_theater = session::active() && view.0.theater && target.is_some();
     let want = VrRigPose {
         active: session::active(),
         base: Transform { translation: view.0.base_pos, rotation: view.0.base_rot, scale: Vec3::ONE },
         recenter: if settings.software_recenter { VrRigPose::recenter_from(yaw, pos) } else { Transform::IDENTITY },
         head_position: settings.head_position,
+        theater: in_theater,
     };
-    if pose.active != want.active || pose.base != want.base || pose.recenter != want.recenter || pose.head_position != want.head_position {
+    if pose.active != want.active || pose.base != want.base || pose.recenter != want.recenter || pose.head_position != want.head_position || pose.theater != want.theater {
         *pose = want;
+    }
+    let source = target.map(|t| t.0.clone());
+    let aspect = source.as_ref().and_then(|h| images.get(h)).map(|i| i.width() as f32 / i.height().max(1) as f32).unwrap_or(1280.0 / 896.0);
+    // the room's forward in the tracking space is the recenter heading (software recenter), else raw -Z
+    let room_yaw = if settings.software_recenter { yaw } else { 0.0 };
+    let t = VrTheater { active: in_theater, source, aspect, room_yaw };
+    if *theater != t {
+        *theater = t;
     }
 }
 
@@ -211,8 +253,30 @@ pub(crate) fn frustum_scales(fov: &[[f32; 4]; 2], head_off: f32, view_window: [f
     (h, v)
 }
 
+/// N100F `cull_margin`: the head frustum is widened by this so nothing pops at the eye edges.
+const CULL_MARGIN: f32 = 1.25;
+
+/// Pure: RW camera matrix (right, up, at, pos) of a Bevy camera pose (inverse of `rw_camera_transform`).
+pub(crate) fn ltm_of(pos: Vec3, rot: Quat) -> scooby_recomp::engine::camera::DTMatrix {
+    let (x, y, z) = (rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z);
+    scooby_recomp::engine::camera::DTMatrix { right: (-x).to_array(), up: y.to_array(), at: (-z).to_array(), pos: pos.to_array() }
+}
+
 fn vr_frustum(mut game: ResMut<Game>, stats: Res<StereoStats>, view: Res<ComfortView>, cam: Res<ComfortCameraIn>) {
-    let (h, v) = if session::active() && stats.max_htan > 0.0 {
+    // N100F pc_vr_cull_override: on the follow rig the world is culled from the HEAD pose (the PS2 camera is
+    // somewhere else entirely), with the widest eye tangents x cull_margin
+    let head_cull = session::active() && stats.max_htan > 0.0 && view.0.follow && view.0.eye_pos.is_finite() && view.0.eye_rot.is_finite();
+    let cull = head_cull.then(|| ltm_of(view.0.eye_pos, view.0.eye_rot));
+    for c in game.rt.gfx.cameras.cameras.iter_mut().flatten() {
+        if c.vr_cull != cull {
+            c.vr_cull = cull;
+        }
+    }
+    let (h, v) = if head_cull {
+        let vw = game.rt.gfx.cameras.cameras.iter().flatten().next().map(|c| c.rw.view_window).unwrap_or([0.0, 0.0]);
+        let (h, v) = frustum_scales(&stats.fov, 0.0, vw);
+        (h * CULL_MARGIN, v * CULL_MARGIN)
+    } else if session::active() && stats.max_htan > 0.0 {
         let vw = game.rt.gfx.cameras.cameras.iter().flatten().next().map(|c| c.rw.view_window).unwrap_or([0.0, 0.0]);
         let off = (view.0.eye_rot * Vec3::NEG_Z).angle_between(cam.cam_rot * Vec3::NEG_Z);
         frustum_scales(&stats.fov, if off.is_finite() { off } else { 0.0 }, vw)
@@ -256,8 +320,9 @@ fn fog_to_eyes(mut commands: Commands, cam: Query<Option<Ref<bevy::pbr::Distance
 }
 
 /// VR polish 1: the screen-space passes draw onto the panel (draw_sprites / draw_hud read it).
-fn panel_flag(cfg: Res<HudLayerConfig>) {
-    VR_PANEL.store(cfg.enabled, Ordering::Relaxed);
+/// In the theater the flat picture is drawn exactly as on the desktop (fades included), so the panel mode is off.
+fn panel_flag(cfg: Res<HudLayerConfig>, theater: Res<VrTheater>) {
+    VR_PANEL.store(cfg.enabled && !theater.active, Ordering::Relaxed);
 }
 
 /// VR polish 1: keep the menu's NOCLIP row in step with F3.
@@ -286,6 +351,9 @@ const FADE_DISTANCE_M: f32 = 0.3;
 /// 34-degree dark rectangle on the panel.
 fn vr_fade(
     mut commands: Commands,
+    time: Res<Time>,
+    view: Res<ComfortView>,
+    mut blink: Local<(f32, f32)>,
     head: Res<HudHeadPose>,
     root: Query<Entity, With<VrStageRoot>>,
     mut quad: Query<(&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>), With<VrFadeQuad>>,
@@ -293,6 +361,14 @@ fn vr_fade(
     mut mats: ResMut<Assets<StandardMaterial>>,
 ) {
     let fade = *VR_FADE.lock().unwrap();
+    // N100F cut(): full black at once, then back over the cut's duration (snap, mode change, warp, recenter)
+    if let Some(b) = view.0.blink.filter(|b| *b > 0.0) {
+        *blink = (b, b);
+    } else {
+        blink.0 = (blink.0 - time.delta_secs()).max(0.0);
+    }
+    let cut_a = if blink.1 > 0.0 { blink.0 / blink.1 } else { 0.0 };
+    let fade = if cut_a > fade.map_or(0.0, |c| c[3]) { Some([0.0, 0.0, 0.0, cut_a]) } else { fade };
     let tf = Transform { translation: head.position + head.rotation * Vec3::new(0.0, 0.0, -FADE_DISTANCE_M), rotation: head.rotation, scale: Vec3::ONE };
     if let Some((mut t, mut v, m)) = quad.iter_mut().next() {
         let vis = if fade.is_some_and(|c| c[3] > 0.0) { Visibility::Visible } else { Visibility::Hidden };
@@ -496,6 +572,21 @@ mod tests {
     }
 
     #[test]
+    fn head_relative_movement_and_head_cull_matrix() {
+        // head and game camera agree: unchanged
+        assert_eq!(head_relative_stick(128, 0, 0.3, 0.3), (128, 0));
+        // head turned 90 deg left of the game camera: stick forward = the camera's left
+        let (lx, ly) = head_relative_stick(128, 1, std::f32::consts::FRAC_PI_2, 0.0);
+        assert!(lx <= 2 && (ly as i32 - 128).abs() <= 1, "{lx} {ly}");
+        assert_eq!(head_relative_stick(128, 128, 1.0, 0.0), (128, 128));
+        // ltm_of inverts rw_camera_transform
+        let rot = Quat::from_euler(EulerRot::YXZ, 0.7, -0.2, 0.0);
+        let m = ltm_of(Vec3::new(1.0, 2.0, 3.0), rot);
+        let t = scooby_recomp::engine::gfx::bevy_adapter::rw_camera_transform(&m);
+        assert!(t.translation.distance(Vec3::new(1.0, 2.0, 3.0)) < 1e-5 && t.rotation.angle_between(rot) < 1e-4);
+    }
+
+    #[test]
     fn frustum_covers_eyes_and_head_look() {
         let d = |x: f32| x.to_radians();
         let fov = [[d(-54.0), d(40.0), d(44.0), d(-50.0)], [d(-40.0), d(54.0), d(44.0), d(-50.0)]];
@@ -593,13 +684,25 @@ fn interp(game: Res<Game>, comfort: Res<ComfortSettings>, mut st: ResMut<VrInter
 
 /// While the headset session runs the flat game view (a second full scene render into the desktop window) is
 /// off: the window keeps the last image. `SCOOBY_VR_MIRROR=1` keeps rendering it.
-fn flat_mirror(mut q: Query<&mut Camera, Or<(With<GameCam>, With<crate::game_cams::StencilCam>)>>) {
+/// N100F theater: the flat view is the theater picture, so it renders while the theater is up; its own display
+/// decode (order 3) stays off then (the eye overlay camera decodes the whole eye, theater screen included).
+fn flat_mirror(
+    theater: Res<VrTheater>,
+    mut q: Query<&mut Camera, Or<(With<GameCam>, With<crate::game_cams::StencilCam>)>>,
+    mut decode: Query<&mut Camera, (With<game_fx::DisplayDecode>, Without<EyeView>, Without<EyeShotCam>, Without<GameCam>, Without<crate::game_cams::StencilCam>)>,
+) {
     static MIRROR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *MIRROR.get_or_init(|| std::env::var("SCOOBY_VR_MIRROR").is_ok_and(|v| v == "1"));
-    let on = keep || !session::active();
+    let on = keep || !session::active() || theater.active;
     for mut c in &mut q {
         if c.is_active != on {
             c.is_active = on;
+        }
+    }
+    let dec = !(session::active() && theater.active);
+    for mut c in &mut decode {
+        if c.is_active != dec {
+            c.is_active = dec;
         }
     }
 }
@@ -636,13 +739,14 @@ const STENCIL_TAIL_FRAMES: u32 = 3;
 
 /// The eye stencil-mask cameras run only while a stencil-writing object (STENCIL_LAYER) is drawn, plus a short
 /// tail. `SCOOBY_VR_STENCIL_ALWAYS=1` keeps them on.
-fn stencil_wanted(q: Query<(&RenderLayers, Option<&Visibility>), (With<Mesh3d>, Without<Camera>)>, mut want: ResMut<EyeStencilWanted>, mut idle: Local<u32>) {
+fn stencil_wanted(theater: Res<VrTheater>, q: Query<(&RenderLayers, Option<&Visibility>), (With<Mesh3d>, Without<Camera>)>, mut want: ResMut<EyeStencilWanted>, mut idle: Local<u32>) {
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *ALWAYS.get_or_init(|| std::env::var("SCOOBY_VR_STENCIL_ALWAYS").is_ok_and(|v| v == "1"));
     let layer = RenderLayers::layer(STENCIL_LAYER);
     let any = always || q.iter().any(|(l, v)| v != Some(&Visibility::Hidden) && l.intersects(&layer));
     *idle = if any { 0 } else { idle.saturating_add(1) };
-    let on = *idle <= STENCIL_TAIL_FRAMES;
+    // theater: the eyes draw no world, so no eye stencil masks either
+    let on = *idle <= STENCIL_TAIL_FRAMES && !theater.active;
     if want.0 != on {
         want.0 = on;
     }

@@ -48,7 +48,8 @@ pub fn eye_msaa() -> Msaa {
     match std::env::var("SCOOBY_VR_MSAA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(EYE_MSAA) {
         1 | 0 => Msaa::Off,
         2 => Msaa::Sample2,
-        8 => Msaa::Sample8,
+        // Adreno 740 (Quest 3) has no 8x MSAA: wgpu validation aborts the app (Run 3 crash)
+        8 if !cfg!(target_os = "android") => Msaa::Sample8,
         _ => Msaa::Sample4,
     }
 }
@@ -95,11 +96,14 @@ pub struct VrRigPose {
     pub recenter: Transform,
     /// apply head translation (6DoF); false = only the eye offsets around the head centre
     pub head_position: bool,
+    /// N100F theater (title, cutscenes, movies, loading): the eyes draw no world, only the overlay layers (the theater
+    /// screen showing the game's flat picture) on black
+    pub theater: bool,
 }
 
 impl Default for VrRigPose {
     fn default() -> Self {
-        VrRigPose { active: false, base: Transform::IDENTITY, recenter: Transform::IDENTITY, head_position: true }
+        VrRigPose { active: false, base: Transform::IDENTITY, recenter: Transform::IDENTITY, head_position: true, theater: false }
     }
 }
 
@@ -404,9 +408,17 @@ fn update_eye_cameras(
     stats.max_htan = max_eye_htan(&stats.fov, 0.0);
     for (ev, mut cam, mut tf, mut proj) in &mut eyes {
         let i = ev.eye as usize;
-        let on = render && (ev.role != EyeRole::Stencil || stencil_wanted.0);
+        let theater = rig.active && rig.theater;
+        let on = render && (ev.role != EyeRole::Stencil || stencil_wanted.0) && !(theater && ev.role != EyeRole::Overlay);
         if cam.is_active != on {
             cam.is_active = on;
+        }
+        if ev.role == EyeRole::Overlay {
+            // theater: the overlay camera is the first pass of the eye, so it clears to black (N100F's dark room)
+            let black = matches!(cam.clear_color, bevy::camera::ClearColorConfig::Custom(_));
+            if black != theater {
+                cam.clear_color = if theater { bevy::camera::ClearColorConfig::Custom(Color::BLACK) } else { bevy::camera::ClearColorConfig::None };
+            }
         }
         let o = &views[i].pose.orientation;
         let eye = Transform { translation: pos(i) * ws, rotation: (recenter.rotation * Quat::from_xyzw(o.x, o.y, o.z, o.w)).normalize(), scale: Vec3::ONE };

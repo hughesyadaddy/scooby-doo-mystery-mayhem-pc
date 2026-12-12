@@ -18,6 +18,8 @@
 //! camera (order 11, render layer [`MENU_RENDER_LAYER`]) on top of the HUD, sprites and movies: into the HUD
 //! panel image when the panel is enabled, else onto the window.
 use crate::engine::settings::MSAA;
+/// MSAA choices of the VR menu: the Quest 3 GPU (Adreno 740) supports 1, 2 and 4 samples only (8x crashed Run 3)
+const VR_MSAA: &[u32] = if cfg!(target_os = "android") { &[1, 2, 4] } else { &MSAA };
 use crate::vr::hud_layer::{HudFollowMode, HudLayerConfig, HudRecenter, HudTarget, msaa_from_samples};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget, ScalingMode};
@@ -327,7 +329,7 @@ impl VrMenu {
             MenuItem::SnapAngle => s.snap_angle_deg = step_in(&SNAP_ANGLES, s.snap_angle_deg, d, false),
             MenuItem::Vignette => s.vignette = !s.vignette,
             MenuItem::Hud => s.hud_mode = step_in(&HudFollowMode::ALL, s.hud_mode, d, true),
-            MenuItem::Msaa => s.msaa = step_in(&MSAA, s.msaa, d, false),
+            MenuItem::Msaa => s.msaa = step_in(VR_MSAA, s.msaa, d, false),
             MenuItem::RenderScale => s.render_scale = step_in(&RENDER_SCALES, s.render_scale, d, false),
             MenuItem::Noclip => s.noclip = !s.noclip,
             MenuItem::Recenter | MenuItem::Close => {}
@@ -352,7 +354,7 @@ impl VrMenu {
                 let before = s.clone();
                 match it {
                     MenuItem::SnapAngle => s.snap_angle_deg = step_in(&SNAP_ANGLES, s.snap_angle_deg, 1, true),
-                    MenuItem::Msaa => s.msaa = step_in(&MSAA, s.msaa, 1, true),
+                    MenuItem::Msaa => s.msaa = step_in(VR_MSAA, s.msaa, 1, true),
                     MenuItem::RenderScale => s.render_scale = step_in(&RENDER_SCALES, s.render_scale, 1, true),
                     _ => {
                         self.adjust(1, s, out);

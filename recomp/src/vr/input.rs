@@ -118,6 +118,9 @@ pub struct VrInputFrame {
     pub menu: bool,
     /// the comfort rig turns the view with the Touch right stick X: keep it away from the game camera
     pub consume_turn: bool,
+    /// the N100F follow rig owns the whole right stick (Touch and gamepad: X orbits, Y zooms) and the game camera gets
+    /// none of it (N100F pc_vr_pad zeroes the C-stick while the rig is live)
+    pub rig_stick: bool,
     /// headset on (else Touch is ignored: the controllers lie on the desk)
     pub headset_on: bool,
     /// headset-off pause / resume: neutral pad, then wait until every button is released
@@ -162,6 +165,8 @@ pub struct VrInput {
     pub pad: PadState,
     /// Touch right stick X after the deadzone (the comfort rig's turn axis), -1..1, + = right
     pub turn_axis: f32,
+    /// right stick Y, raw (the follow rig's zoom; it shapes it), -1..1, + = pushed forward
+    pub zoom_axis: f32,
     pub events: VrInputEvents,
     /// the Touch state the mapper saw this frame (neutral while off) and its QVR_MAPPER_EVT_* bits
     pub touch: qvr_touch_state,
@@ -172,7 +177,7 @@ impl VrInput {
     pub fn new(settings: VrInputSettings) -> VrInput {
         let mapper = build_mapper(&settings);
         let events = VrInputEvents { backend: mapper.backend(), ..Default::default() };
-        VrInput { settings, mapper, gp_r3: HoldTimer::default(), gp_bumpers: HoldTimer::default(), latch: 0, wait_release: false, prev_buttons: 0, touch_pad: qvr_pad_state::default(), gamepad_pad: qvr_pad_state::default(), pad: neutral_pad(), turn_axis: 0.0, events, touch: qvr_touch_state { active: 0, ..Default::default() }, mapper_events: 0 }
+        VrInput { settings, mapper, gp_r3: HoldTimer::default(), gp_bumpers: HoldTimer::default(), latch: 0, wait_release: false, prev_buttons: 0, touch_pad: qvr_pad_state::default(), gamepad_pad: qvr_pad_state::default(), pad: neutral_pad(), turn_axis: 0.0, zoom_axis: 0.0, events, touch: qvr_touch_state { active: 0, ..Default::default() }, mapper_events: 0 }
     }
 
     /// Same, with a given mapper backend (tests run both the questvr and the soft mapper).
@@ -207,11 +212,16 @@ impl VrInput {
         self.mapper_events = tev;
         let dz = self.settings.mapper.stick_deadzone;
         self.turn_axis = if touch.active != 0 { qvr::stick_deadzone(touch.stick[1][0], 0.0, dz).0 } else { 0.0 };
+        self.zoom_axis = if touch.active != 0 { touch.stick[1][1].clamp(-1.0, 1.0) } else { 0.0 };
         if f.menu && self.settings.menu_stick_dpad {
             tp.buttons |= stick_dpad(tp.lx, tp.ly, self.settings.menu_stick_threshold);
         }
         if f.consume_turn && !f.menu {
             tp.rx = 0.0;
+        }
+        let rig_stick = f.rig_stick && !f.menu;
+        if rig_stick {
+            tp.ry = 0.0;
         }
         self.touch_pad = tp;
 
@@ -219,6 +229,18 @@ impl VrInput {
         let mut gp = qvr_pad_state::default();
         for p in &f.gamepads {
             qvr::pad_merge(&mut gp, p);
+        }
+        if rig_stick {
+            // the further-pushed of Touch and gamepad drives the rig; the game camera sees a centred stick
+            let gx = qvr::stick_deadzone(gp.rx.clamp(-1.0, 1.0), 0.0, dz).0;
+            if gx.abs() > self.turn_axis.abs() {
+                self.turn_axis = gx;
+            }
+            if gp.ry.abs() > self.zoom_axis.abs() {
+                self.zoom_axis = gp.ry.clamp(-1.0, 1.0);
+            }
+            gp.rx = 0.0;
+            gp.ry = 0.0;
         }
         self.gamepad_pad = gp;
         let gp_recenter = self.gp_r3.step(gp.buttons & qvr::QVR_PAD_RTHUMB != 0, f.now, self.settings.gamepad_recenter_hold_s);
@@ -440,13 +462,14 @@ pub struct VrTouchFeed {
 pub struct VrInputContext {
     pub menu: bool,
     pub consume_turn: bool,
+    pub rig_stick: bool,
     pub headset_on: bool,
     pub block: bool,
 }
 
 impl Default for VrInputContext {
     fn default() -> Self {
-        VrInputContext { menu: true, consume_turn: false, headset_on: true, block: false }
+        VrInputContext { menu: true, consume_turn: false, rig_stick: false, headset_on: true, block: false }
     }
 }
 
@@ -498,7 +521,7 @@ pub fn vr_input_system(
     state.0.events.modmenu_open = events.modmenu_open;
     state.0.events.recenter_pending = events.recenter_pending;
     // VR-B's menu owns the pad while open: neutral to the game, then wait for every button to be released
-    let frame = VrInputFrame { now: time.elapsed_secs_f64(), touch: feed.touch, gamepads: pads, menu: ctx.menu || menu_open.0, consume_turn: ctx.consume_turn && !menu_open.0, headset_on: ctx.headset_on, block: ctx.block || menu_open.0 };
+    let frame = VrInputFrame { now: time.elapsed_secs_f64(), touch: feed.touch, gamepads: pads, menu: ctx.menu || menu_open.0, consume_turn: ctx.consume_turn && !menu_open.0, rig_stick: ctx.rig_stick && !menu_open.0, headset_on: ctx.headset_on, block: ctx.block || menu_open.0 };
     out.0 = state.0.step(&frame);
     *events = state.0.events.clone();
 }
@@ -702,7 +725,7 @@ mod tests {
 
     fn frame(m: &mock::MockFrame) -> VrInputFrame {
         let menu = matches!(m.scene, Scene::Title | Scene::Menu);
-        VrInputFrame { now: m.t, touch: Some(m.touch), gamepads: vec![m.gamepad], menu, consume_turn: m.scene == Scene::Gameplay, headset_on: qvr::headset_visible(m.session_state), block: !qvr::headset_visible(m.session_state) }
+        VrInputFrame { now: m.t, touch: Some(m.touch), gamepads: vec![m.gamepad], menu, consume_turn: m.scene == Scene::Gameplay, rig_stick: false, headset_on: qvr::headset_visible(m.session_state), block: !qvr::headset_visible(m.session_state) }
     }
 
     /// Runs the script from t0 to t1 at 90 Hz; returns (OR of PS2 buttons, last pad).
@@ -891,5 +914,15 @@ mod tests {
         let gp = qvr_pad_state { rx: -1.0, ..Default::default() };
         let p = v.step(&VrInputFrame { now: 0.04, gamepads: vec![gp], consume_turn: true, headset_on: true, ..Default::default() });
         assert_eq!(p.rx, 1);
+        // N100F follow rig: both pads' right sticks drive the rig (X orbit, Y zoom), the game camera gets none
+        let gp = qvr_pad_state { rx: -1.0, ry: 0.8, ..Default::default() };
+        let p = v.step(&VrInputFrame { now: 0.06, gamepads: vec![gp], consume_turn: true, rig_stick: true, headset_on: true, ..Default::default() });
+        assert_eq!((p.rx, p.ry), (128, 128));
+        assert!(v.turn_axis < -0.99 && (v.zoom_axis - 0.8).abs() < 1e-6);
+        let mut t2 = qvr_touch_state::default();
+        t2.stick[1] = [0.0, -0.9];
+        let p = v.step(&VrInputFrame { now: 0.08, touch: Some(t2), consume_turn: true, rig_stick: true, headset_on: true, ..Default::default() });
+        assert_eq!(p.ry, 128);
+        assert!((v.zoom_axis + 0.9).abs() < 1e-6);
     }
 }

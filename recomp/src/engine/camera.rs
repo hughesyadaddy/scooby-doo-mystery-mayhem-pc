@@ -311,6 +311,9 @@ pub struct EFCamera {
     pub fog_type: u32,
     /// +0x24c
     pub fog_density: f32,
+    /// VR (not in the original): the culling pose of the main view (Night of 100 Frights `pc_vr_cull_override`: the
+    /// head, not the PS2 camera, once the comfort rig owns the view). None = cull from [`EFCamera::ltm`] as the game set it.
+    pub vr_cull: Option<DTMatrix>,
 }
 
 impl EFCamera {
@@ -337,6 +340,7 @@ impl EFCamera {
             fog_enabled: 0,
             fog_type: 1,
             fog_density: 0.5,
+            vr_cull: None,
         };
         c.SetDisplayArea([0.0, 0.0, 1.0, 1.0], screen.unwrap_or((0, 0)));
         let (x, y) = match screen {
@@ -359,7 +363,7 @@ impl EFCamera {
             self.GetCameraProjection(),
         );
         let g = self.guard_frustum;
-        g.TransformPlanes(&self.ltm, &mut self.world_guard_frustum);
+        g.TransformPlanes(self.vr_cull.as_ref().unwrap_or(&self.ltm), &mut self.world_guard_frustum);
     }
     /// The frustum refresh both ProjectOntoFrustum and IsSphereInFrustrum (API) do first.
     pub fn refresh_frustum(&mut self) {
@@ -369,7 +373,7 @@ impl EFCamera {
             self.frustum_dirty = 0;
         }
         let f = self.frustum;
-        f.TransformPlanes(&self.ltm, &mut self.world_frustum);
+        f.TransformPlanes(self.vr_cull.as_ref().unwrap_or(&self.ltm), &mut self.world_frustum);
         self.UpdateGuardBand();
     }
     /// EFCamera::SetClearColor (0x0026d100)
@@ -772,7 +776,7 @@ impl EFGraphicsMgrCameras {
         let Some(c) = self.GetCamera(a0) else { return 0 };
         c.refresh_frustum();
         let mut out = [0.0; 3];
-        let r = c.world_frustum.ProjectOntoFrustum(&c.ltm, mem.rv3(a1), &mut out);
+        let r = c.world_frustum.ProjectOntoFrustum(c.vr_cull.as_ref().unwrap_or(&c.ltm), mem.rv3(a1), &mut out);
         mem.wv3(a2, out);
         r as u8
     }
