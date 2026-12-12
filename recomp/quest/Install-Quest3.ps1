@@ -13,7 +13,7 @@ Only touches this app's package (adb install -r replaces it in place, keeping it
 param(
     [string]$Apk = (Join-Path $PSScriptRoot "MysteryMayhemVR-Quest3.apk"),
     [string]$Iso = "\\lokey-nas.lan\Game_Rips\PS2\Scooby-Doo! Mystery Mayhem (USA) (En,Fr).iso",
-    [string]$DataCache = "H:\vr-builds\mayhem-rust\quest-data\data",
+    [string]$DataCache = "H:\vr-builds\mayhem-quest-data\data",
     [switch]$SkipData,
     [switch]$SkipApk,
     [switch]$ForceData,

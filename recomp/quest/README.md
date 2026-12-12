@@ -8,7 +8,7 @@ Scooby-Doo! Mystery Mayhem VR as a native Quest 3 app (arm64-v8a APK): no PC, NA
 - OpenXR: `bevy_mod_openxr` 0.6 (Vulkan) loads the Khronos `libopenxr_loader.so` packed in the APK (questvr dist
   0.2.12, arm64-v8a), which talks to the headset's own runtime.
 - Game data: like Night of 100 Frights Q3, no disc image on the headset. Install-Quest3.ps1 extracts the disc once on
-  the PC into loose files (`H:\vr-builds\mayhem-rust\quest-data\data`, 3.35 GB, never in git) and pushes them to
+  the PC into loose files (`H:\vr-builds\mayhem-quest-data\data`, 3.35 GB, never in git) and pushes them to
   `/sdcard/Android/data/com.duffhughes.mysterymayhemvr/files/data`. The engine reads that folder directly
   (`engine::iso` loose mode: same names as on the disc). Too big for the APK itself: MOVIES alone is 2.34 GB.
 - Also in the app folder: `ScoobyMM/` (settings.toml, saves, logs/game.log) and an optional `quest.env`
