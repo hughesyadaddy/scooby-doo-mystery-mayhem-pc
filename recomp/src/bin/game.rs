@@ -36,6 +36,9 @@ mod game_route;
 mod game_vr;
 // VR polish 1: PC-port noclip (F3 / in-VR menu, opt-in)
 mod game_noclip;
+// Quest 3 standalone (recomp/quest cdylib): Android start-up (files dir, game.log, mobile VR defaults); never in PC builds
+#[cfg(target_os = "android")]
+mod game_android;
 
 /// VR polish 1: the screen-space passes draw onto the 4:3 VR HUD panel (set every frame by `game_vr` from the
 /// HUD routing switch; always false on the flat path). The panel is exactly the PS2 4:3 screen, so no Hor+
@@ -2584,6 +2587,16 @@ fn shots_and_exit(mut commands: Commands, mut game: ResMut<Game>, target: Option
     if ["book_closed", "book_open_beam", "j7_hud_capture", "ghost_captured"].iter().all(|n| g.shot_done.contains(n)) && g.hold == 0 {
         exit.write(AppExit::Success);
     }
+}
+
+/// Quest 3 standalone: the NativeActivity entry point of libscooby_mayhem.so (what #[bevy_main] generates, with
+/// game_android::prepare first: app folder, game.log, VR on). Never compiled for the PC.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(android_app: bevy::android::android_activity::AndroidApp) {
+    game_android::prepare(&android_app);
+    let _ = bevy::android::ANDROID_APP.set(android_app);
+    main();
 }
 
 fn main() {

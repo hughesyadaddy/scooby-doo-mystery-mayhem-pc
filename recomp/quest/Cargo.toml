@@ -1,0 +1,59 @@
+# Quest 3 standalone (Meta Horizon OS / Android arm64-v8a): the game binary (src/bin/game.rs) built as a
+# NativeActivity cdylib `libscooby_mayhem.so`, packaged into an APK by build-apk.ps1. A separate package so the
+# PC builds (game.exe / launcher / tests in ../Cargo.toml) are untouched; build it only for aarch64-linux-android.
+[package]
+name = "scooby_mayhem_quest"
+version = "1.0.0-rc.2"
+edition = "2024"
+publish = false
+
+[lib]
+name = "scooby_mayhem"
+path = "../src/bin/game.rs"
+crate-type = ["cdylib"]
+doctest = false
+test = false
+
+[features]
+default = ["vr"]
+# the cfg names game.rs and its modules test (same meaning as in ../Cargo.toml)
+vr = ["game", "scooby_recomp/vr"]
+game = ["scooby_recomp/game"]
+viewer = ["scooby_recomp/viewer"]
+ship = ["game", "scooby_recomp/ship"]
+rt = ["game", "scooby_recomp/rt"]
+solari = ["scooby_recomp/solari"]
+
+[dependencies]
+scooby_recomp = { path = "..", default-features = false }
+log = "0.4"
+# game.rs names bevy_mesh directly (same crate ../Cargo.toml pulls in through `bevy_render`)
+bevy_mesh = "0.19.1"
+
+[dependencies.bevy]
+version = "0.19.1"
+default-features = false
+features = ["default_app", "bevy_gilrs", "3d_bevy_render", "bevy_winit", "bevy_window", "std", "multi_threaded", "png", "tonemapping_luts", "zstd_rust", "android-native-activity"]
+
+[dependencies.bevy_audio]
+version = "0.19.1"
+default-features = false
+features = ["wav"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+# Quest 3: same distribution profile as the PC game (thin LTO, unwind for the crash log); symbols stripped from
+# the packaged .so by build-apk.ps1 (llvm-strip), the unstripped one stays in the target dir.
+[profile.release]
+incremental = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
+debug = 0
+panic = "unwind"
+
+# same vendored bevy_audio as ../Cargo.toml (device-loss detection)
+[patch.crates-io]
+bevy_audio = { path = "../vendor/bevy_audio" }

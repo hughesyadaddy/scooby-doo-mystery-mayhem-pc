@@ -24,6 +24,35 @@ pub struct IsoFs {
     /// P34 R6: sector layout of the image file: (bytes per sector, offset of the 2048 user bytes).
     /// 2048/0 = .iso; 2352/24 = raw MODE2/2352 .bin/.img; 2352/16 = raw MODE1/2352.
     layout: (u64, u64),
+    /// Quest 3 standalone: the disc's files extracted to a folder (no image): upper-case path -> file on disk
+    loose: Option<HashMap<String, PathBuf>>,
+}
+
+/// Loose-files mode (Quest 3 standalone; any run given a folder instead of an image): every file under `root`,
+/// keyed like the disc names (upper case, '/' separators, no ";1"): (file on disk, size).
+pub fn loose_index(root: &Path) -> std::io::Result<HashMap<String, (PathBuf, u32)>> {
+    let mut files = HashMap::new();
+    let mut stack = vec![(String::new(), root.to_path_buf())];
+    while let Some((prefix, dir)) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let name = norm(&e.file_name().to_string_lossy());
+            let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let md = e.metadata()?;
+            if md.is_dir() {
+                stack.push((full, e.path()));
+            } else if md.len() <= u32::MAX as u64 {
+                files.insert(full, (e.path(), md.len() as u32));
+            }
+        }
+        if files.len() > 200_000 {
+            break;
+        }
+    }
+    if files.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no game files in {}", root.display())));
+    }
+    Ok(files)
 }
 
 /// P34 R6: a .cue sheet names its data track file (`FILE "x.bin" BINARY`, relative to the sheet);
@@ -61,6 +90,16 @@ impl IsoFs {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let io = |e: std::io::Error| EngineError::Io(e.to_string());
         let path = resolve_image(path.as_ref()).map_err(io)?;
+        // Quest 3 standalone: a folder of extracted disc files (loose files) instead of an image, same names
+        if path.is_dir() {
+            let idx = loose_index(&path).map_err(io)?;
+            let files = idx.iter().map(|(k, (_, s))| (k.clone(), (0, *s))).collect();
+            let loose = Some(idx.into_iter().map(|(k, (p, _))| (k, p)).collect());
+            if !cfg!(test) {
+                super::gamedata::set_iso_path(&path);
+            }
+            return Ok(Self { path, files, layout: (SECTOR, 0), loose });
+        }
         let mut f = File::open(&path).map_err(io)?;
         let layout = [(SECTOR, 0), (2352, 24), (2352, 16)]
             .into_iter()
@@ -122,7 +161,7 @@ impl IsoFs {
         if !cfg!(test) {
             super::gamedata::set_iso_path(&path);
         }
-        Ok(Self { path, files, layout })
+        Ok(Self { path, files, layout, loose: None })
     }
 
     /// DTFsize: file size, or -1 when missing.
@@ -137,6 +176,10 @@ impl IsoFs {
             #[cfg(test)]
             if FAIL_READS.with(|n| n.get() > 0 && { n.set(n.get() - 1); true }) {
                 return Err(std::io::Error::other("injected: the device is not ready (os error 21)"));
+            }
+            if let Some(m) = &self.loose {
+                let p = m.get(&norm(name)).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, name.to_string()))?;
+                return std::fs::read(p);
             }
             let mut f = File::open(&self.path)?;
             read_at(&mut f, self.layout, lba as u64, size as usize)

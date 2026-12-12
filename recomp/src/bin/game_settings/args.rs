@@ -50,6 +50,11 @@ pub(crate) fn parse_args() -> Args {
             }
         }
     }
+    // Quest 3 standalone: the disc image in the app folder (game_android::iso_path); the PC lookups below stay as they are
+    #[cfg(target_os = "android")]
+    if a.iso.is_empty() {
+        a.iso = crate::game_android::iso_path();
+    }
     if a.iso.is_empty() {
         // P34 R4: the disc chosen in the launcher (settings.toml [game] iso)
         let st = std::fs::read_to_string(scooby_recomp::engine::settings::paths().0).ok().and_then(|t| scooby_recomp::engine::settings::Settings::parse(&t).ok());

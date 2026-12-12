@@ -57,12 +57,20 @@ pub struct DiscIndex {
     files: HashMap<String, (u32, u32)>,
     /// (bytes per sector, offset of the 2048 user bytes): 2048/0 .iso, 2352/24 MODE2, 2352/16 MODE1
     layout: (u64, u64),
+    /// Quest 3 standalone: extracted disc files (engine::iso::loose_index), read in place
+    loose: Option<HashMap<String, PathBuf>>,
 }
 
 impl DiscIndex {
     /// Walks the ISO-9660 directory tree (same rules as engine::iso::IsoFs::open).
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = crate::engine::iso::resolve_image(path.as_ref())?;
+        if path.is_dir() {
+            let idx = crate::engine::iso::loose_index(&path)?;
+            let files = idx.iter().map(|(k, (_, s))| (k.clone(), (0, *s))).collect();
+            let loose = Some(idx.into_iter().map(|(k, (p, _))| (k, p)).collect());
+            return Ok(DiscIndex { path, files, layout: (SECTOR, 0), loose });
+        }
         let mut f = File::open(&path)?;
         let layout = [(SECTOR, 0), (2352, 24), (2352, 16)]
             .into_iter()
@@ -108,12 +116,31 @@ impl DiscIndex {
                 files.extend(alt);
             }
         }
-        Ok(DiscIndex { path, files, layout })
+        Ok(DiscIndex { path, files, layout, loose: None })
     }
 
     /// file size, None when the file is not on the disc
     pub fn size(&self, name: &str) -> Option<usize> {
         self.files.get(&norm(name)).map(|e| e.1 as usize)
+    }
+
+    /// true = extracted disc files (no image handle: [`Self::read_loose`])
+    pub fn is_loose(&self) -> bool {
+        self.loose.is_some()
+    }
+
+    /// loose-files mode: `len` bytes at byte `off` of file `name`
+    pub fn read_loose(&self, name: &str, off: usize, len: usize) -> std::io::Result<Vec<u8>> {
+        let key = norm(name);
+        let p = self.loose.as_ref().and_then(|m| m.get(&key)).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, name.to_string()))?;
+        if off + len > self.files.get(&key).map_or(0, |e| e.1 as usize) {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "range past the end of the file"));
+        }
+        let mut f = File::open(p)?;
+        f.seek(SeekFrom::Start(off as u64))?;
+        let mut v = vec![0u8; len];
+        f.read_exact(&mut v)?;
+        Ok(v)
     }
 
     /// `len` bytes at byte `off` of file `name`, through the open image handle `f`
@@ -466,7 +493,9 @@ fn fill(sh: &Shared, b: &StreamBuf, file: &mut Option<File>, urgent: bool) -> bo
         let n = SLICE.min(b.len - filled);
         let mut tries = 0;
         let data = loop {
-            let r = match file {
+            let r = if sh.disc.is_loose() {
+                sh.disc.read_loose(&b.path, filled, n)
+            } else { match file {
                 Some(f) => sh.disc.read_range(f, &b.path, filled, n),
                 None => match File::open(&sh.disc.path) {
                     Ok(f) => {
@@ -475,7 +504,7 @@ fn fill(sh: &Shared, b: &StreamBuf, file: &mut Option<File>, urgent: bool) -> bo
                     }
                     Err(e) => Err(e),
                 },
-            };
+            } };
             match r {
                 Ok(d) => break Some(d),
                 Err(e) => {
