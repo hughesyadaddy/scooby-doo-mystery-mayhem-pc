@@ -55,7 +55,15 @@ pub(crate) fn prepare(app: &AndroidApp) {
     eprintln!("quest: env {}", set.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
     match data_dir(&files).or_else(|| find_iso(&files)) {
         Some(p) => eprintln!("quest: game data {}", p.display()),
-        None => eprintln!("quest: NO GAME DATA in {}/data (run quest/Install-Quest3.ps1 on the PC: it extracts the disc and pushes the files)", files.display()),
+        None => {
+            let d = files.join("data");
+            eprintln!(
+                "quest: NO GAME DATA in {}/data (SYSTEM.CNF {:?}, LEVEL {:?}); run quest/Install-Quest3.ps1 on the PC: it extracts the disc and pushes the files",
+                files.display(),
+                std::fs::metadata(d.join("SYSTEM.CNF")).map(|m| m.len()),
+                std::fs::metadata(d.join("LEVEL")).map(|m| m.is_dir())
+            );
+        }
     }
 }
 
