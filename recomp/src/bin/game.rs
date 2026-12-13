@@ -2519,6 +2519,8 @@ fn shots_and_exit(mut commands: Commands, mut game: ResMut<Game>, target: Option
         if n == 0 {
             let path = format!("{dir}/{name}.png");
             eprintln!("game: screenshot {path} at frame {}", g.steps);
+            let (hit, miss, rej) = scooby_recomp::engine::gfx::hd_textures::stats();
+            eprintln!("game: hd_textures replaced {hit}, no file {miss}, rejected {rej} ({} files)", scooby_recomp::engine::gfx::hd_textures::file_count());
             if std::env::var_os("GAME_DEBUG").is_some() {
                 let p = g.rt.particles.lock().unwrap();
                 for (i, (_, w)) in p.hud.slots.iter().enumerate() {
@@ -2732,7 +2734,10 @@ fn game_main() {
         let _ = std::fs::create_dir_all(d);
     }
     // VR fidelity: mipmapped trilinear 16x anisotropic world textures in VR runs only (flat output unchanged)
-    scooby_recomp::engine::gfx::bevy_adapter::set_vr_textures(vr);
+    // Flat: graphics.anisotropy > 1 (default 16, like the original PC release) gives the same mip chain + trilinear +
+    // anisotropic filtering, so floors and walls stop shimmering at 4K / ultrawide; anisotropy = 1 keeps the PS2 look.
+    scooby_recomp::engine::gfx::bevy_adapter::set_vr_textures(vr || pcs.graphics.anisotropy > 1);
+    scooby_recomp::engine::gfx::bevy_adapter::set_anisotropy(if vr { 16 } else { pcs.graphics.anisotropy });
     // P26 R21: GS blending in display space (GAME_LINEAR_BLEND=1 = the old linear-light path)
     scooby_recomp::engine::gfx::bevy_adapter::set_display_space(std::env::var_os("GAME_LINEAR_BLEND").is_none());
     // P40 R3 (B#9): GS subtract 0xa1 as a real ReverseSubtract blend (GAME_SUBBLEND_HW=0: old Multiply approximation)

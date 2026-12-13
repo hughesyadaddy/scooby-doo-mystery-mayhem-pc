@@ -8,7 +8,7 @@
 //! - stdout / stderr (every `eprintln!`) go to `ScoobyMM/logs/game.log` (Android sends them to /dev/null).
 //! - VR is always on (`SCOOBY_VR=1`): the headset's own OpenXR runtime through the Khronos loader in the APK.
 //! - Mobile GPU defaults (Adreno 740): eye scale 0.72 of the PC 2900x3104 (= 2088x2234, about the Quest 3
-//!   recommended size) and 2x MSAA; `quest.env` lines `KEY=VALUE` override any `SCOOBY_*` / `GAME_*` setting.
+//!   recommended size) and 4x MSAA (tile-based Adreno resolves 4x on chip; 2x left jaggies on every edge); `quest.env` lines `KEY=VALUE` override any `SCOOBY_*` / `GAME_*` setting.
 use bevy::android::android_activity::AndroidApp;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -19,7 +19,7 @@ pub(crate) const PACKAGE: &str = "com.duffhughes.mysterymayhemvr";
 static FILES: OnceLock<PathBuf> = OnceLock::new();
 
 /// Mobile defaults set before `main` unless the environment or quest.env already has them.
-pub(crate) const DEFAULTS: &[(&str, &str)] = &[("SCOOBY_VR", "1"), ("SCOOBY_VR_EYE_SCALE", "0.72"), ("SCOOBY_VR_MSAA", "2")];
+pub(crate) const DEFAULTS: &[(&str, &str)] = &[("SCOOBY_VR", "1"), ("SCOOBY_VR_EYE_SCALE", "0.72"), ("SCOOBY_VR_MSAA", "4")];
 
 /// The app folder (external files dir).
 pub(crate) fn files_dir() -> PathBuf {

@@ -111,6 +111,7 @@ pub fn texture_to_image(t: &RwTexture) -> Image {
     // HD replacements always get the full chain + trilinear + anisotropic (a 4x texture without mips aliases on
     // every screen), with the cut-out rule taken from the ORIGINAL alpha: the HD alpha has an anti-aliased ramp
     // around the 50% edge, so cut-outs keep a thresholded chain and never fade or grow a dark fringe.
+    // Flat PC runs get the same with graphics.anisotropy > 1 (default 16, the original PC release's anisotropy=16).
     let nearest = (t.filter_addressing & 0xff) == 1 || (t.filter_addressing & 0xff) == 3;
     if (hd.is_some() || (vr_textures() && !nearest)) && w > 1 && h > 1 {
         let binary = is_cutout(&t.rgba);
@@ -122,7 +123,7 @@ pub fn texture_to_image(t: &RwTexture) -> Image {
             d.mag_filter = F::Linear;
             d.min_filter = F::Linear;
             d.mipmap_filter = F::Linear;
-            d.anisotropy_clamp = VR_ANISOTROPY;
+            d.anisotropy_clamp = anisotropy();
         }
     }
     img
@@ -142,6 +143,15 @@ pub fn set_vr_textures(on: bool) {
 }
 pub fn vr_textures() -> bool {
     VR_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+static ANISOTROPY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(VR_ANISOTROPY);
+/// Anisotropy clamp of the mipmapped textures (1, 2, 4, 8 or 16; other values are rounded down to one of them).
+pub fn set_anisotropy(n: u32) {
+    let v = [16u16, 8, 4, 2, 1].into_iter().find(|&a| a as u32 <= n.max(1)).unwrap_or(1);
+    ANISOTROPY.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn anisotropy() -> u16 {
+    ANISOTROPY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// RGBA8 mip chain, level 0 first (layer-major order as `Image::data` wants it). Box filter in the texture's

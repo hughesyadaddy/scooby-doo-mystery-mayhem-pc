@@ -35,6 +35,8 @@ pub const RESOLUTIONS: [(u32, u32); 8] = [(640, 480), (1024, 768), (1280, 720), 
 pub const FPS_CAPS: [u32; 6] = [0, 30, 60, 120, 144, 240];
 /// MSAA sample counts (1 = off).
 pub const MSAA: [u32; 4] = [1, 2, 4, 8];
+/// Anisotropic texture filtering choices (1 = off: the PS2's single-level bilinear textures).
+pub const ANISOTROPY: [u32; 5] = [1, 2, 4, 8, 16];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graphics {
@@ -46,11 +48,16 @@ pub struct Graphics {
     pub fps_cap: u32,
     /// MSAA samples of the game cameras (1 = off; the port's default is 4). Applies on restart.
     pub msaa: u32,
+    /// FXAA on the 3D view after MSAA (the original PC release's fxaa=1). Applies on restart.
+    pub fxaa: bool,
+    /// Anisotropic filtering of the world textures (> 1 also gives them a mip chain + trilinear, like the
+    /// original PC release's anisotropy=16; 1 = the PS2's single-level look). Applies on restart.
+    pub anisotropy: u32,
 }
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { window_mode: WindowMode::Borderless, resolution: None, vsync: true, fps_cap: 0, msaa: 4 }
+        Graphics { window_mode: WindowMode::Borderless, resolution: None, vsync: true, fps_cap: 0, msaa: 8, fxaa: true, anisotropy: 16 }
     }
 }
 
@@ -159,6 +166,7 @@ impl Settings {
         s += &format!("window_mode = \"{}\"   # windowed | borderless | fullscreen\n", g.window_mode.name());
         s += &format!("resolution = \"{}\"\n", g.resolution.map_or("default".into(), |(w, h)| format!("{w}x{h}")));
         s += &format!("vsync = {}\nfps_cap = {}   # 0 = off\nmsaa = {}   # 1 = off, 2, 4, 8 (restart)\n", g.vsync, g.fps_cap, g.msaa);
+        s += &format!("fxaa = {}   # smooth the 3D view's edges after MSAA (restart)\nanisotropy = {}   # texture filtering 1 (off), 2, 4, 8, 16 (restart)\n", g.fxaa, g.anisotropy);
         s += &format!("\n[audio]\nmaster = {}\nmusic = {}\nsfx = {}\nvoice = {}\nmute = {}\n", a.master, a.music, a.sfx, a.voice, a.mute);
         s += &format!("\n[remaster]\nlighting = {}\ntexture_pack = {}\n", self.remaster.lighting, self.remaster.texture_pack);
         s += &format!("\n[launcher]\nskip = {}\ntab = {}\n", self.launcher.skip, self.launcher.tab);
@@ -218,6 +226,8 @@ impl Settings {
                 ("graphics", "resolution") => g.resolution = if v == "default" { None } else { Some(parse_res(v).ok_or_else(|| err("expected \"WxH\""))?) },
                 ("graphics", "vsync") => g.vsync = flag()?,
                 ("graphics", "fps_cap") => g.fps_cap = int()?.min(1000),
+                ("graphics", "fxaa") => g.fxaa = flag()?,
+                ("graphics", "anisotropy") => g.anisotropy = ANISOTROPY.into_iter().find(|&m| m == int().unwrap_or(0)).ok_or_else(|| err("expected 1/2/4/8/16"))?,
                 ("graphics", "msaa") => g.msaa = MSAA.into_iter().find(|&m| m == int().unwrap_or(0)).ok_or_else(|| err("expected 1/2/4/8"))?,
                 ("audio", "master") => a.master = num()?.clamp(0.0, 1.0),
                 ("audio", "music") => a.music = num()?.clamp(0.0, 1.0),

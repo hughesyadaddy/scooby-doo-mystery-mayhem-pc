@@ -145,7 +145,7 @@ pub struct PcSettingsPlugin;
 
 impl Plugin for PcSettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (apply_live, apply_msaa, fit_fullscreen.after(apply_live), window_icon)).add_systems(Last, fps_cap);
+        app.add_systems(Update, (apply_live, apply_msaa, apply_fxaa, fit_fullscreen.after(apply_live), window_icon)).add_systems(Last, fps_cap);
     }
 }
 
@@ -234,13 +234,25 @@ fn apply_msaa(mut q: Query<&mut Msaa, Added<Camera>>) {
     let want = match get().graphics.msaa {
         1 => Msaa::Off,
         2 => Msaa::Sample2,
-        8 => Msaa::Sample8,
+        // Adreno 740 (Quest 3) has no 8x MSAA (wgpu validation abort): stay at 4x there
+        8 if !cfg!(target_os = "android") => Msaa::Sample8,
         _ => return,
     };
     for mut m in &mut q {
         if *m == Msaa::Sample4 {
             *m = want;
         }
+    }
+}
+
+/// FXAA on the 3D game view (graphics.fxaa, default on like the original PC release): after the MSAA resolve,
+/// before the HUD / sprite cameras draw on top, so the HUD stays sharp. Not on the Quest (no flat view there).
+fn apply_fxaa(mut commands: Commands, q: Query<Entity, Added<crate::game_cams::GameCam>>) {
+    if cfg!(target_os = "android") || !get().graphics.fxaa {
+        return;
+    }
+    for e in &q {
+        commands.entity(e).insert(bevy::anti_alias::fxaa::Fxaa::default());
     }
 }
 
