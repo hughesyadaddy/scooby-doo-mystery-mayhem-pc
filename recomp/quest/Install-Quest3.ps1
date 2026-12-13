@@ -7,6 +7,8 @@ game files (levels, models, textures, voices, music, movies) and those are copie
   .\Install-Quest3.ps1 -SkipData       # APK only (game files already on the headset)
   .\Install-Quest3.ps1 -Iso "D:\x.iso" # extract another copy of the disc
   .\Install-Quest3.ps1 -Logs           # pull ScoobyMM\logs from the headset into .\quest-logs
+  .\Install-Quest3.ps1 -SkipApk -SkipData   # only (re)push the HD texture pack (files/hd_textures, picked up automatically)
+  .\Install-Quest3.ps1 -SkipHd        # leave the HD texture pack out (the game then uses the original textures)
 Needs: developer mode on the headset, "Allow USB debugging" accepted in the headset, exactly one adb device.
 Only touches this app's package (adb install -r replaces it in place, keeping its saves); never stops other apps.
 #>
@@ -18,6 +20,11 @@ param(
     [switch]$SkipApk,
     [switch]$ForceData,
     [switch]$Logs,
+    # HD texture pack (Night of 100 Frights recipe, recomp/src/engine/gfx/hd_textures.rs): <name>_<crc8>.png files, cached
+    # on this PC next to the game files and pushed to files/hd_textures; delete that folder on the headset to go back
+    [string]$HdTextures = "\\lokey-nas\Games\Scooby_Doo_Mystery_Mayhem\Quest_Scratch\hd-textures\hd",
+    [string]$HdCache = "H:\vr-builds\mayhem-quest-data\hd_textures",
+    [switch]$SkipHd,
     [string]$Serial = ""
 )
 $ErrorActionPreference = "Stop"
@@ -88,6 +95,33 @@ if (-not $SkipData) {
         if ($LASTEXITCODE -ne 0) { throw "moving the game files into place failed" }
         & $adb -s $s shell "echo '$stamp' > '$dir/data/.mmvr-data'"
         "Game files copied."
+    }
+}
+if (-not $SkipHd) {
+    if (Test-Path -LiteralPath $HdTextures) {
+        New-Item -ItemType Directory -Force $HdCache | Out-Null
+        robocopy $HdTextures $HdCache *.png /MIR /NFL /NDL /NJH /NJS /NP /R:2 /W:2 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "copying the HD textures from $HdTextures failed (robocopy $LASTEXITCODE)" }
+    }
+    $hd = @(Get-ChildItem $HdCache -Filter *.png -File -ErrorAction SilentlyContinue)
+    if ($hd.Count -gt 0) {
+        $hstamp = "files=$($hd.Count) bytes=$(($hd | Measure-Object Length -Sum).Sum)"
+        $hhave = (& $adb -s $s shell "cat '$dir/hd_textures/.mmvr-hd' 2>/dev/null")
+        if (-not $ForceData -and "$hhave".Trim() -eq $hstamp) {
+            "HD textures already on the headset ($hstamp)."
+        } else {
+            "Copying the HD texture pack to the headset ($hstamp)..."
+            $stage = '/sdcard/Download/mmvr-hd-stage'
+            & $adb -s $s shell rm -rf "$stage" "$dir/hd_textures"
+            & $adb -s $s shell mkdir -p "$stage"
+            & $adb -s $s push "$HdCache" "$stage/"
+            if ($LASTEXITCODE -ne 0) { throw "adb push of the HD textures failed" }
+            $leaf = Split-Path $HdCache -Leaf
+            & $adb -s $s shell "mv '$stage/$leaf' '$dir/hd_textures' && chmod -R o+rX '$dir/hd_textures' && rm -rf '$stage'"
+            if ($LASTEXITCODE -ne 0) { throw "moving the HD textures into place failed" }
+            & $adb -s $s shell "echo '$hstamp' > '$dir/hd_textures/.mmvr-hd'"
+            "HD textures copied."
+        }
     }
 }
 ""

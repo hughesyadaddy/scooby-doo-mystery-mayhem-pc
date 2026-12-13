@@ -29,6 +29,8 @@ bevy_app = { version = "0.19.1", default-features = false }
 bevy_time = { version = "0.19.1", default-features = false }
 log = "0.4"
 sha1_smol = "1.0.1"
+# HD texture pack (src/engine/gfx/hd_textures.rs): PNG replacements; already in the lock via bevy_image
+png = "0.18.1"
 # WP-P3: pure-Rust MPEG-2 video decoder for the MOVIES*.PSS FMVs (no system ffmpeg)
 na_mpeg2_decoder = { path = "vendor/na_mpeg2_decoder" }
 

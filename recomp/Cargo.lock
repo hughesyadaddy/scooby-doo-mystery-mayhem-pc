@@ -4274,6 +4274,7 @@ dependencies = [
  "log",
  "na_mpeg2_decoder",
  "openxr",
+ "png",
  "questvr-sys",
  "sha1_smol",
  "wgpu-types",

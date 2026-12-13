@@ -45,6 +45,11 @@ pub fn set_iso_path(p: &Path) {
     }
 }
 
+/// The disc image (or Quest 3 loose data folder) the engine opened first, if any.
+pub fn iso_path() -> Option<PathBuf> {
+    ISO_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// P40 R6: the disc image for tests from any worktree: $SCOOBY_ISO, $GAME_ISO, the worktree root
 /// (recomp/..), then the main checkout found through the worktree's `.git` file (gitdir: <main>/.git/worktrees/<n>).
 pub fn find_test_iso() -> Option<PathBuf> {

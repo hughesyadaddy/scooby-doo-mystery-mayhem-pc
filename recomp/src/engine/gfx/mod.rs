@@ -5,6 +5,7 @@
 //! coordinator builds Bevy meshes from `RpClump`/`RpWorld` data.
 #![allow(non_snake_case)]
 
+pub mod hd_textures;
 pub mod hierarchy;
 pub mod mgr;
 pub mod render;

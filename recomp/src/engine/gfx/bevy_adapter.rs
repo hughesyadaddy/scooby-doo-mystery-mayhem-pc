@@ -90,10 +90,17 @@ pub fn rw_mat(m: &[f32; 16]) -> Mat4 {
 /// clamp-to-edge, but RW textures default to rwTEXTUREADDRESSWRAP and the game's UVs run far
 /// outside 0..1 — e.g. the book cover 0.38..8.03 — so every surface sampled one edge texel).
 pub fn texture_to_image(t: &RwTexture) -> Image {
+    // HD texture pack (Night of 100 Frights recipe): a matching hd_textures/<name>_<crc8>.png replaces the
+    // pixels; the sampler / addressing and the alpha decisions (GfxCache: blend vs alpha test) stay the original's
+    let hd = super::hd_textures::replacement(&t.name, t.width, t.height, &t.rgba);
+    let (w, h, px) = match &hd {
+        Some(x) => (x.width, x.height, &x.rgba),
+        None => (t.width, t.height, &t.rgba),
+    };
     let mut img = Image::new(
-        Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },
+        Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        t.rgba.clone(),
+        px.clone(),
         tex_format(),
         RenderAssetUsages::default(),
     );
@@ -101,8 +108,13 @@ pub fn texture_to_image(t: &RwTexture) -> Image {
     // VR fidelity (Night of 100 Frights recipe): the PS2 textures carry one level only, so floors and walls
     // shimmer at the headset's resolution. VR runs get a full mip chain + trilinear + 16x anisotropic
     // filtering on the bilinear (linear-filtered) textures; the flat output is unchanged.
-    if vr_textures() && t.width > 1 && t.height > 1 && (t.filter_addressing & 0xff) != 1 && (t.filter_addressing & 0xff) != 3 {
-        let (data, levels) = build_mip_chain(t.width, t.height, &t.rgba);
+    // HD replacements always get the full chain + trilinear + anisotropic (a 4x texture without mips aliases on
+    // every screen), with the cut-out rule taken from the ORIGINAL alpha: the HD alpha has an anti-aliased ramp
+    // around the 50% edge, so cut-outs keep a thresholded chain and never fade or grow a dark fringe.
+    let nearest = (t.filter_addressing & 0xff) == 1 || (t.filter_addressing & 0xff) == 3;
+    if (hd.is_some() || (vr_textures() && !nearest)) && w > 1 && h > 1 {
+        let binary = is_cutout(&t.rgba);
+        let (data, levels) = build_mip_chain_ex(w, h, px, binary);
         img.data = Some(data);
         img.texture_descriptor.mip_level_count = levels;
         if let bevy_image::ImageSampler::Descriptor(d) = &mut img.sampler {
@@ -114,6 +126,11 @@ pub fn texture_to_image(t: &RwTexture) -> Image {
         }
     }
     img
+}
+
+/// Cut-out alpha only (every texel 0 or >= 250, some 0): drawn alpha-tested; its mips keep binary alpha.
+pub fn is_cutout(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] >= 250) && rgba.chunks_exact(4).any(|p| p[3] == 0)
 }
 
 /// VR fidelity: anisotropic filtering of the VR textures (wgpu clamps it to the adapter's maximum).
@@ -132,7 +149,11 @@ pub fn vr_textures() -> bool {
 /// fringes; textures with cut-out alpha only (0 / 255) keep binary alpha (threshold 50%) so leaves and fences
 /// do not fade out in the distance.
 pub fn build_mip_chain(w: u32, h: u32, rgba: &[u8]) -> (Vec<u8>, u32) {
-    let binary = rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] >= 250) && rgba.chunks_exact(4).any(|p| p[3] == 0);
+    build_mip_chain_ex(w, h, rgba, is_cutout(rgba))
+}
+
+/// [build_mip_chain] with the cut-out decision made by the caller (HD textures: from the original's alpha).
+pub fn build_mip_chain_ex(w: u32, h: u32, rgba: &[u8], binary: bool) -> (Vec<u8>, u32) {
     let mut out = rgba.to_vec();
     let (mut cw, mut ch) = (w as usize, h as usize);
     let mut cur = rgba.to_vec();
